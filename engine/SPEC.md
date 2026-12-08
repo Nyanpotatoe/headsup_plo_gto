@@ -182,7 +182,9 @@ The table in layer A is hero-only and independent of player count. For N opponen
 
 The AKs-vs-A5s direction is a hypothesis, not a rule: it depends on how the opponent treats second-best flushes (a cautious opponent folds K-high flushes to bets). Do not hardcode it.
 
-## 8. Layer D interfaces (to be specified separately)
+## 8. Layer D interfaces
+
+The full layer D spec (opponent model, game tree, best response, preflop depth limit, interfaces) is in [SPEC_D.md](SPEC_D.md); the notes below are the original sketch and SPEC_D.md supersedes them where they differ.
 
 - OpponentModel.p_action(opp_hand_features, board, street, node, stack_ratio) returns probabilities over fold/call/raise.
 - Range update: w(h) <- w(h) x p_action(action | h, context), renormalize.
