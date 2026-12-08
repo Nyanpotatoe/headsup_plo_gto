@@ -1,0 +1,21 @@
+[package]
+name = "hu-plo-lab"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "hu_plo_lab_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+plo4-engine = { path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1

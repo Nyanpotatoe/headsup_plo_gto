@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag name for the draft release (for example v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  # Defaults to this repo; set the RELEASE_REPO variable (and RELEASE_TOKEN secret) to publish elsewhere.
+  TARGET_REPO: ${{ vars.RELEASE_REPO || github.repository }}
+  GH_TOKEN: ${{ vars.RELEASE_REPO && secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create draft release (if missing)
+        run: |
+          gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1 || \
+          gh release create "$TAG" --repo "$TARGET_REPO" --draft --title "HU PLO Lab $TAG" \
+            --notes-file "src-tauri/How to install.txt"
+
+  build:
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundle: nsis
+            glob: src-tauri/target/release/bundle/nsis/*-setup.exe
+            asset: HU-PLO-Lab-Setup.exe
+          - os: ubuntu-22.04
+            bundle: appimage
+            glob: src-tauri/target/release/bundle/appimage/*.AppImage
+            asset: HU-PLO-Lab.AppImage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux build dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libfuse2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri
+            engine
+      - run: npm ci
+      # tauri-action builds only (no release inputs); upload is done below to control file names and the target repo.
+      - uses: tauri-apps/tauri-action@v0
+        with:
+          args: --bundles ${{ matrix.bundle }}
+      - name: Upload with stable file name
+        shell: bash
+        run: |
+          f=$(ls ${{ matrix.glob }} | head -n 1)
+          cp "$f" "${{ matrix.asset }}"
+          gh release upload "$TAG" "${{ matrix.asset }}" "src-tauri/How to install.txt" --clobber --repo "$TARGET_REPO"

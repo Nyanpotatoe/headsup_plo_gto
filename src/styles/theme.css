@@ -1,0 +1,151 @@
+@import 'tailwindcss';
+
+/* `static` keeps every token emitted: components read them through var() in inline styles,
+   which Tailwind's usage scan cannot see. */
+@theme static {
+  --font-sans: 'Inter Variable', Inter, system-ui, sans-serif;
+
+  --color-bg: #0f1115;
+  --color-surface: #171a21;
+  --color-surface-2: #1f232c;
+  --color-border: #2a2f3a;
+  --color-text: #e6e8ee;
+  --color-text-muted: #9aa3b2;
+  --color-accent: #7c5cff;
+  --color-positive: #22c55e;
+  --color-negative: #ef4444;
+  --color-warning: #f59e0b;
+
+  --color-action-fold: #4a7dd8;
+  --color-action-passive: #3fae6a;
+  --color-action-agg-1: #f0a35b;
+  --color-action-agg-2: #e2703a;
+  --color-action-agg-3: #c9422f;
+  --color-action-agg-4: #a32638;
+  --color-action-allin: #6e1f4f;
+
+  --color-suit-s: #3b3f4a;
+  --color-suit-h: #d6404e;
+  --color-suit-d: #3a7bd5;
+  --color-suit-c: #2f9e5a;
+
+  --color-grade-perfect: #22c55e;
+  --color-grade-good: #84cc16;
+  --color-grade-inaccuracy: #eab308;
+  --color-grade-mistake: #f97316;
+  --color-grade-blunder: #ef4444;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-bg font-sans text-sm text-text;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+}
+
+/*
+ * Motion (DESIGN_RULES 4.6). Everything is cosmetic: state changes at once and the classes below
+ * only show how it got there. Durations come from a `data-motion` ancestor; without one, or with
+ * `off` or reduced motion, nothing moves and every element is in its resting place.
+ */
+@layer components {
+  [data-motion='normal'] {
+    --motion: 280ms;
+  }
+  [data-motion='fast'] {
+    --motion: 150ms;
+  }
+
+  .motion-deal {
+    animation: motion-deal var(--motion, 0ms) ease-out backwards;
+  }
+  .motion-flip {
+    animation: motion-flip var(--motion, 0ms) ease-out backwards;
+  }
+  /* A bet slides from its player to the bet spot. */
+  .motion-chip {
+    animation: motion-chip var(--motion, 0ms) ease-out backwards;
+  }
+  /* Bets gather into the pot, so the chips rest invisible. */
+  .motion-sweep {
+    opacity: 0;
+    animation: motion-sweep var(--motion, 0ms) ease-in-out both;
+  }
+  /* The pot slides to the winner. */
+  .motion-award {
+    animation: motion-chip var(--motion, 0ms) ease-in-out backwards;
+  }
+  .motion-fold {
+    animation: motion-fold var(--motion, 0ms) ease-out backwards;
+  }
+  .motion-turn {
+    animation: motion-turn var(--motion, 0ms) ease-out;
+  }
+
+  [data-motion='off'] [class*='motion-'] {
+    animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-motion] [class*='motion-'] {
+      animation: none;
+    }
+  }
+}
+
+@keyframes motion-deal {
+  from {
+    opacity: 0;
+    transform: translateY(-16px) scale(0.85);
+  }
+}
+@keyframes motion-flip {
+  from {
+    opacity: 0;
+    transform: rotateY(90deg);
+  }
+}
+@keyframes motion-chip {
+  from {
+    opacity: 0.3;
+    transform: translateY(var(--chip-from, 0));
+  }
+}
+@keyframes motion-sweep {
+  0% {
+    opacity: 1;
+    transform: translateY(var(--chip-from, 0));
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(var(--chip-to, 0));
+  }
+}
+@keyframes motion-fold {
+  from {
+    opacity: 1;
+    filter: grayscale(0);
+  }
+}
+@keyframes motion-turn {
+  from {
+    box-shadow: 0 0 0 8px var(--color-accent);
+  }
+}

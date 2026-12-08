@@ -1,0 +1,7 @@
+dist
+coverage
+package-lock.json
+*.md
+# Kept exactly as written.
+src/core/types.ts
+src/solutions/types.ts

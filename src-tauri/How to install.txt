@@ -1,0 +1,17 @@
+HU PLO Lab - how to install
+
+WINDOWS
+1. Download HU-PLO-Lab-Setup.exe and double-click it.
+2. Windows may show a blue "Windows protected your PC" screen, because the app is not
+   signed. Click "More info", then "Run anyway".
+3. Finish the installer. HU PLO Lab appears in the Start menu. No admin rights needed.
+
+LINUX (AppImage)
+1. Download HU-PLO-Lab.AppImage.
+2. Make it runnable: right-click the file, Properties, Permissions, tick "Allow executing
+   file as program". Or in a terminal: chmod +x HU-PLO-Lab.AppImage
+3. Double-click it, or run ./HU-PLO-Lab.AppImage
+4. If nothing happens, your system may lack FUSE 2. On Ubuntu/Debian run:
+   sudo apt install libfuse2   (on Ubuntu 24.04: sudo apt install libfuse2t64)
+
+The app runs fully on your computer. It needs no account and no internet connection.

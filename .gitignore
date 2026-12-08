@@ -1,0 +1,11 @@
+node_modules/
+dist/
+engine/target/
+engine/out/
+coverage/
+.vite/
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
