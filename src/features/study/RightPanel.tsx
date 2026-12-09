@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import type { MatrixSelection } from '@/core';
 import type { ActionPath, HandFilterSpec, NodeState } from '@/solutions';
+import { ApproxBadge, ApproxContext, SolveProgress, isApproximate } from '@/features/opponent';
 import { EmptyState, Skeleton, Spinner, Tabs } from '@/ui';
 import { CategoryBreakdown, UnfilteredCategoryBreakdown } from './CategoryBreakdown';
 import { activeCategories } from './filterSpec';
@@ -48,6 +49,7 @@ export function RightPanel({
   uncategorizedSpec,
   onSelection,
   onPath,
+  progress,
 }: {
   node: NodeState;
   selection: MatrixSelection;
@@ -56,6 +58,8 @@ export function RightPanel({
   uncategorizedSpec: HandFilterSpec | undefined;
   onSelection: (selection: MatrixSelection) => void;
   onPath: (path: ActionPath) => void;
+  /** 0..1 while a long solve runs; the engine provider hands it in. */
+  progress?: number;
 }) {
   const panel = useStudyStore((s) => s.panel);
   const setPanel = useStudyStore((s) => s.setPanel);
@@ -66,55 +70,64 @@ export function RightPanel({
   // While a new node loads, the table still holds the previous one.
   const current = table.data?.strategy.node.path.join('.') === node.path.join('.');
   const active = activeCategories(categories, node.street);
+  const strategy = current ? table.data?.strategy : undefined;
   const categorized = active.preflopTags.length + active.made.length + active.draws.length > 0;
 
   return (
-    <aside className="flex w-[420px] shrink-0 flex-col overflow-hidden rounded-md border border-border bg-surface">
-      <StrategySummary
-        node={node}
-        shown={current ? table.data?.summary : undefined}
-        full={current ? table.data?.strategy.summary : undefined}
-        filtered={spec !== undefined}
-        loading={table.loading}
-        onAct={(action) => onPath([...node.path, action.id])}
-      />
-      <HandFilterBar
-        street={node.street}
-        selection={selection}
-        onSelection={onSelection}
-        leading={
-          <Tabs
-            aria-label="Hand views"
-            tabs={PANELS}
-            value={panel}
-            onChange={setPanel}
-            className="shrink-0 border-b-0"
-          />
-        }
-      />
-      <div className="min-h-0 flex-1">
-        {table.error ? (
-          <EmptyState title="Could not load the strategy" description={table.error.message} />
-        ) : panel === 'engine' ? (
-          <EnginePanel node={node} />
-        ) : panel === 'hands' ? (
-          <Hands table={table} />
-        ) : categorized ? (
-          <UnfilteredCategoryBreakdown
-            spotId={node.spotId}
-            path={node.path}
-            spec={uncategorizedSpec}
-          />
-        ) : (
-          <CategoryBreakdown data={table.data} loading={table.loading} />
+    <ApproxContext.Provider value={isApproximate(strategy)}>
+      <aside className="flex w-[420px] shrink-0 flex-col overflow-hidden rounded-md border border-border bg-surface">
+        {(isApproximate(strategy) || progress !== undefined) && (
+          <div className="flex flex-col gap-1 border-b border-border px-2 py-1">
+            <ApproxBadge quality={strategy?.quality} seRoot={strategy?.seRoot} />
+            <SolveProgress progress={progress} label="Solving this node" />
+          </div>
         )}
-      </div>
-      <HandDetail
-        node={node}
-        hand={selected.hand}
-        strategy={selected.strategy}
-        loading={selected.loading}
-      />
-    </aside>
+        <StrategySummary
+          node={node}
+          shown={current ? table.data?.summary : undefined}
+          full={current ? table.data?.strategy.summary : undefined}
+          filtered={spec !== undefined}
+          loading={table.loading}
+          onAct={(action) => onPath([...node.path, action.id])}
+        />
+        <HandFilterBar
+          street={node.street}
+          selection={selection}
+          onSelection={onSelection}
+          leading={
+            <Tabs
+              aria-label="Hand views"
+              tabs={PANELS}
+              value={panel}
+              onChange={setPanel}
+              className="shrink-0 border-b-0"
+            />
+          }
+        />
+        <div className="min-h-0 flex-1">
+          {table.error ? (
+            <EmptyState title="Could not load the strategy" description={table.error.message} />
+          ) : panel === 'engine' ? (
+            <EnginePanel node={node} />
+          ) : panel === 'hands' ? (
+            <Hands table={table} />
+          ) : categorized ? (
+            <UnfilteredCategoryBreakdown
+              spotId={node.spotId}
+              path={node.path}
+              spec={uncategorizedSpec}
+            />
+          ) : (
+            <CategoryBreakdown data={table.data} loading={table.loading} />
+          )}
+        </div>
+        <HandDetail
+          node={node}
+          hand={selected.hand}
+          strategy={selected.strategy}
+          loading={selected.loading}
+        />
+      </aside>
+    </ApproxContext.Provider>
   );
 }

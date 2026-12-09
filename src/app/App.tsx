@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router';
 import { EngineContext, createEngineClient } from '@/engine';
 import { EquityPage } from '@/features/equity';
+import { OpponentGallery } from '@/features/opponent';
 import { PracticePage } from '@/features/practice';
 import { StudyPage } from '@/features/study';
 import { Gallery } from '@/ui/Gallery';
@@ -17,6 +18,7 @@ export function AppRoutes() {
         <Route path="practice" element={<PracticePage />} />
         <Route path="equity" element={<EquityPage />} />
         {import.meta.env.DEV && <Route path="__ui" element={<Gallery />} />}
+        {import.meta.env.DEV && <Route path="__ui/opponent" element={<OpponentGallery />} />}
       </Route>
     </Routes>
   );

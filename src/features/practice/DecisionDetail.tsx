@@ -1,21 +1,28 @@
 import clsx from 'clsx';
 import { Link } from 'react-router';
 import type { Hand } from '@/core';
+import { ApproxBadge, isApproximate } from '@/features/opponent';
 import { fmtBb, fmtPct } from '@/lib';
 import { ActionLegend, FrequencyBar, GradeBadge, actionColor, actionSegments } from '@/ui';
 import type { Decision } from './hand';
 import { studyLink } from './studyLink';
 
 function EvList({ decision }: { decision: Decision }) {
-  const { node, chosenId, freqs, evs } = decision;
-  const best = Math.max(...evs);
+  const { node, chosenId, freqs } = decision;
+  // An approximate result grades on single hands but shows only the hand class's EV.
+  const evs = isApproximate(decision) ? decision.groupEvs : decision.evs;
+  const best = evs ? Math.max(...evs) : 0;
   return (
     <table className="w-full border-separate border-spacing-y-1 text-xs tabular-nums">
       <thead>
         <tr className="text-text-muted">
           <th className="px-2 text-left font-medium">Action</th>
           <th className="px-2 text-right font-medium">Freq</th>
-          <th className="px-2 text-right font-medium">EV (bb)</th>
+          {evs && (
+            <th className="px-2 text-right font-medium">
+              {isApproximate(decision) ? 'Class EV (bb)' : 'EV (bb)'}
+            </th>
+          )}
         </tr>
       </thead>
       <tbody>
@@ -36,15 +43,17 @@ function EvList({ decision }: { decision: Decision }) {
                 </span>
               </td>
               <td className={clsx(cell, 'text-right')}>{fmtPct(freqs[i] ?? 0)}</td>
-              <td
-                className={clsx(
-                  cell,
-                  'rounded-r-sm border-r text-right',
-                  evs[i] === best && 'font-semibold text-positive',
-                )}
-              >
-                {fmtBb(evs[i] ?? 0)}
-              </td>
+              {evs && (
+                <td
+                  className={clsx(
+                    cell,
+                    'rounded-r-sm border-r text-right',
+                    evs[i] === best && 'font-semibold text-positive',
+                  )}
+                >
+                  {fmtBb(evs[i] ?? 0)}
+                </td>
+              )}
             </tr>
           );
         })}
@@ -70,6 +79,7 @@ export function DecisionDetail({
       <div className="flex items-center gap-3">
         <GradeBadge grade={grade} />
         <span className="font-medium">{chosen?.label}</span>
+        <ApproxBadge quality={decision.quality} seRoot={decision.seRoot} />
         <span className="ml-auto text-xs text-text-muted tabular-nums">
           EV loss {fmtBb(evLoss)}bb ({fmtPct(evLossPct)} pot)
         </span>

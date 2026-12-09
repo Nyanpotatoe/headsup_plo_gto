@@ -1,5 +1,6 @@
 import clsx from 'clsx';
-import { memo } from 'react';
+import { memo, useContext } from 'react';
+import { ApproxContext } from '@/features/opponent';
 import { fmtBb, fmtCombos, fmtPct } from '@/lib';
 import type { Action } from '@/solutions';
 import { FrequencyBar, HandCards, actionSegments } from '@/ui';
@@ -34,10 +35,24 @@ function ReachBar({ reach }: { reach: number }) {
   );
 }
 
-function ActionEvs({ evs, actions }: { evs: readonly number[]; actions: readonly Action[] }) {
+function ActionEvs({
+  evs,
+  actions,
+  hidden,
+}: {
+  evs: readonly number[];
+  actions: readonly Action[];
+  hidden: boolean;
+}) {
   const best = maxOf(evs);
   return actions.map((action, i) => {
     const ev = evs[i] ?? 0;
+    if (hidden)
+      return (
+        <span key={action.id} className="text-right text-text-muted">
+          -
+        </span>
+      );
     return (
       <span
         key={action.id}
@@ -73,6 +88,8 @@ export const HandRow = memo(function HandRow(props: HandRowProps) {
   const { freqs, evs } = combo ?? group;
   const count = group.hands.length;
   const weight = combo ? combo.weight : group.weight;
+  // An approximate result shows EVs for groups only, never for one hand.
+  const hideEv = useContext(ApproxContext) && (combo !== null || count === 1);
 
   return (
     <div
@@ -120,9 +137,9 @@ export const HandRow = memo(function HandRow(props: HandRowProps) {
           <ReachBar reach={combo ? combo.weight : group.weight / count} />
         </span>
       )}
-      {view === 'ev' && <ActionEvs evs={evs} actions={actions} />}
+      {view === 'ev' && <ActionEvs evs={evs} actions={actions} hidden={hideEv} />}
       <span role="gridcell" className="text-right tabular-nums">
-        {fmtBb(combo ? maxOf(combo.evs) : group.bestEv)}
+        {hideEv ? '-' : fmtBb(combo ? maxOf(combo.evs) : group.bestEv)}
       </span>
     </div>
   );

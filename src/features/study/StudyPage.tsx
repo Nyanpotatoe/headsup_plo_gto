@@ -1,4 +1,5 @@
 import { useSpots } from '@/solutions';
+import { ExploitSeatToggle, OpponentSelector } from '@/features/opponent';
 import { Button, EmptyState, Spinner } from '@/ui';
 import { ActionStrip } from './ActionStrip';
 import { BoardSelector } from './BoardSelector';
@@ -34,6 +35,10 @@ export function StudyPage() {
       ) : (
         <>
           <ActionStrip spotName={spot.name} chain={chain} onPath={setPath} />
+          <div className="flex shrink-0 items-center gap-4 px-1">
+            <OpponentSelector />
+            <ExploitSeatToggle />
+          </div>
           {chain.node.terminal ? (
             <div className="min-h-0 flex-1">
               <TerminalView node={chain.node} onBack={back} />

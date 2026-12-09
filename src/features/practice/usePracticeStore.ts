@@ -20,6 +20,7 @@
  *   error       message of a failed provider call, else null
  */
 import { create } from 'zustand';
+import { useOpponentStore } from '@/engine/profileStore';
 import { assert, createRng } from '@/lib';
 import type { HandStrategy, SolutionProvider, SpotConfig } from '@/solutions';
 import type { DrillConfig } from './drills';
@@ -124,6 +125,8 @@ export const usePracticeStore = create<PracticeState>()((set, get) => {
       ctx = { provider, spotId: spot.id, rng };
       const hand = await dealHand(ctx, get().config);
       if (!alive()) return;
+      // The engine exploits from the dealt seat; the mock ignores it.
+      useOpponentStore.getState().setHeroSeat(hand.heroSeat);
       set({ spot });
       await proceed(hand, alive);
     });

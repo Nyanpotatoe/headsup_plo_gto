@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { OpponentSelector } from '@/features/opponent';
 import { SegmentedControl, TextInput, Toggle } from '@/ui';
 import { effectivePlayTo, getDrill, seatChoice } from './drills';
 import type { DrillConfig } from './drills';
@@ -105,6 +106,9 @@ export function SetupOptions() {
   return (
     <div className="flex flex-col gap-1 border-t border-border pt-3">
       <TableOptions />
+      <Option label="Opponent">
+        <OpponentSelector />
+      </Option>
       <Option label="Feedback">
         <Toggle
           label="Show strategy after each decision"
