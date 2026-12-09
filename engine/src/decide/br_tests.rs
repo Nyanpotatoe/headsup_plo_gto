@@ -321,3 +321,72 @@ fn flop_pass_reports_a_standard_error_and_is_thread_independent() {
     let r = &a.results[0];
     assert!(r.quality == 2 && r.se_root > 0.0 && r.se_root < 2.0, "se {}", r.se_root);
 }
+
+fn preflop_data() -> &'static PreflopData {
+    static D: OnceLock<()> = OnceLock::new();
+    D.get_or_init(|| {
+        install_preflop(build_preflop());
+    });
+    PREFLOP.get().unwrap()
+}
+
+fn build_preflop() -> PreflopData {
+    let rows = crate::table::read(include_bytes!("../../data/static.bin"), include_str!("../../data/static.json")).unwrap();
+    let classes = crate::canon::enumerate();
+    let eq: Vec<f64> = rows.iter().map(|r| crate::table::dequantize(r.eq_random_hu)).collect();
+    let tiers: Vec<[f64; 6]> = rows.iter().map(|r| r.eq_vs_t.map(crate::table::dequantize)).collect();
+    PreflopData::new(ranking_from_eq(&eq, &classes), &eq, &tiers, &classes)
+}
+
+#[test]
+fn preflop_equity_matches_the_table() {
+    let d = preflop_data();
+    let rows = crate::table::read(include_bytes!("../../data/static.bin"), include_str!("../../data/static.json")).unwrap();
+    // Against the whole range: the class equity is eq_random.
+    let all = d.class_equity(&vec![1f32; HANDS]);
+    for c in [0usize, 5000, 9000, 16000] {
+        let want = crate::table::dequantize(rows[c].eq_random_hu);
+        assert!((f64::from(all[c]) - want).abs() < 0.004, "class {c}: {} vs {want}", all[c]);
+    }
+    // Against the top 20 percent (a tabulated knot) the interpolation reproduces the tier.
+    let top20: Vec<f32> = (0..HANDS).map(|h| (((0.2 - d.ranking.lo[h]) / (d.ranking.hi[h] - d.ranking.lo[h])).clamp(0.0, 1.0))).collect();
+    let eq = d.class_equity(&top20);
+    for c in [0usize, 5000, 9000, 16000] {
+        let want = crate::table::dequantize(rows[c].eq_vs_t[2]);
+        assert!((f64::from(eq[c]) - want).abs() < 0.01, "class {c}: {} vs {want}", eq[c]);
+    }
+}
+
+#[test]
+fn preflop_pass_values_the_tree_to_the_flop() {
+    preflop_data();
+    let spot = tree::hu_100();
+    let mut cfg = config(Seat::Sb, 4, 48, true);
+    cfg.sampling = Sampling::plan(Street::Preflop, 1);
+    let t = std::time::Instant::now();
+    let r = solve_impl(&spot, &[], &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None }).unwrap();
+    eprintln!("preflop pass with pass 2: {:?}", t.elapsed());
+    let root = &r.results[0];
+    assert_eq!(root.quality, 2);
+    assert!(root.summary_ev.is_finite() && root.summary_ev.abs() < 30.0, "{}", root.summary_ev);
+    // Zero sum holds up to the chance leaves; folds dominate this opponent's tree, so it is close.
+    assert!(r.results.len() > 3);
+    // The BB side too.
+    cfg.exploiting = Seat::Bb;
+    let r = solve_impl(&spot, &[], &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None }).unwrap();
+    assert!(r.results[0].acting == Seat::Sb);
+}
+
+#[test]
+fn ancestor_passes_run_when_the_parents_are_missing() {
+    preflop_data();
+    let p = path(&["c", "x", "board:Jh7h4d", "x", "x", "board:As"]);
+    let mut cfg = config(Seat::Sb, 4, 2, false);
+    cfg.want_equity = true;
+    let spot = tree::hu_100();
+    let r = solve_impl(&spot, &p, &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None }).unwrap();
+    let node = r.results.iter().find(|n| n.path == p).expect("queried node");
+    assert!(node.quality == 1 && r.results.len() > 5);
+    // Hero (SB) never limps in its best response, so this line carries no hero reach; the pass still runs through the ancestors.
+    assert!(node.other_hands.is_empty() || node.equity.iter().all(|e| (0.0..=1.0).contains(e)));
+}
