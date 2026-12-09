@@ -39,8 +39,10 @@ pub struct Engine {
 
 /// Seed of every sampled pass (SPEC_D 5.2).
 const DECIDE_SEED: u64 = 1;
-/// Byte limit of the layer D result cache (SPEC_D 5.2).
-const CACHE_BYTES: usize = 192 << 20;
+/// Byte limit of the layer D result cache (SPEC_D 5.2). A solved street holds 150-250 MB (every node keeps
+/// all its live hands), so a whole line from the preflop to the river needs about 800 MB; 192 MB held one street
+/// and made every request re-solve its ancestors.
+const CACHE_BYTES: usize = 768 << 20;
 const WIRE_MAGIC: u32 = 0x4443_5048;
 
 /// Request validated at the boundary; errors, never panics.

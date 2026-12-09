@@ -334,7 +334,7 @@ The TS side builds `NodeState` itself (`tree.ts`) and aligns arrays by the node'
 
 ### 5.2 Cache and request config
 
-- **Cache key**: `(profile hash, exploiting seat, spot id, path)`, path joined with `.`. Rust keeps an LRU by bytes (default 192 MB); one street pass inserts every node of the street (3.4). TS keeps its own LRU of decoded results and drops it whenever the profile or the seat changes.
+- **Cache key**: `(profile hash, exploiting seat, spot id, path)`, path joined with `.`. Rust keeps an LRU by bytes (default 768 MB: a solved street holds 150-250 MB, and a line needs its earlier streets cached); one street pass inserts every node of the street (3.4). TS keeps its own LRU of decoded results and drops it whenever the profile or the seat changes.
 - A node's entry stores only the live hands; typical size 2-8 MB.
 - Request config (fixed by the engine, not exposed): sampling per street (3.6), seed 1, threads = all but one.
 
