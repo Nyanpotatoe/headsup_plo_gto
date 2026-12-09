@@ -11,6 +11,9 @@ pub fn run() {
             engine_bridge::engine_preflop,
             engine_bridge::engine_analyze,
             engine_bridge::engine_top_range,
+            engine_bridge::engine_decide,
+            engine_bridge::engine_decide_cancel,
+            engine_bridge::engine_decide_progress,
         ])
         .run(tauri::generate_context!())
         .expect("error while running HU PLO Lab");

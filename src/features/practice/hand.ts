@@ -1,5 +1,6 @@
 /* One practice hand: dealing it and walking it through the tree. No React, no store. */
 import type { Card, Hand, Player, Street } from '@/core';
+import { useOpponentStore } from '@/engine/profileStore';
 import { assert } from '@/lib';
 import type { Rng } from '@/lib';
 import { boardStep } from '@/solutions';
@@ -118,6 +119,8 @@ export async function runBoards(ctx: HandContext, hand: TableHand): Promise<Tabl
 export async function dealHand(ctx: HandContext, config: DrillConfig): Promise<TableHand> {
   const { provider, spotId, rng } = ctx;
   const heroSeat = dealSeat(config, rng);
+  // The engine's ranges depend on who exploits, so the seat is set before they are fetched.
+  useOpponentStore.getState().setHeroSeat(heroSeat);
   const drill = drillFor(config.drill, heroSeat);
   const path = await startPath(provider, spotId, drill.line);
   const [mine, theirs] = await Promise.all(

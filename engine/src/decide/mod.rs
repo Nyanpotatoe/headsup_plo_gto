@@ -1,4 +1,3 @@
-#![allow(unused_variables, unused_imports, dead_code)] // stubs until the build plans fill them in
 //! Layer D: opponent model, game tree, best response. See SPEC_D.md.
 
 pub mod bucket;

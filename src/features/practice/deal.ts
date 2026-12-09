@@ -1,5 +1,6 @@
 /* Seeded sampling of hands from weighted ranges, and of board cards. */
 import { fullDeck, removeDead } from '@/core';
+import { useOpponentStore } from '@/engine/profileStore';
 import type { Card, Hand, Player } from '@/core';
 import { assert } from '@/lib';
 import type { Rng } from '@/lib';
@@ -98,7 +99,9 @@ export function loadSampler(
 ): Promise<Sampler> {
   let samplers = cache.get(provider);
   if (!samplers) cache.set(provider, (samplers = new Map()));
-  const key = JSON.stringify([spotId, path, player]);
+  // The engine's ranges depend on the exploiting seat and the opponent profile.
+  const { heroSeat, profile } = useOpponentStore.getState();
+  const key = JSON.stringify([spotId, path, player, heroSeat, profile]);
   let sampler = samplers.get(key);
   if (!sampler) {
     sampler = provider.getRange(spotId, path, player).then(createSampler);

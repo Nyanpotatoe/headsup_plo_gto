@@ -20,9 +20,8 @@
  *   error       message of a failed provider call, else null
  */
 import { create } from 'zustand';
-import { useOpponentStore } from '@/engine/profileStore';
 import { assert, createRng } from '@/lib';
-import type { HandStrategy, SolutionProvider, SpotConfig } from '@/solutions';
+import type { HandStrategy, RequestAwareProvider, SolutionProvider, SpotConfig } from '@/solutions';
 import type { DrillConfig } from './drills';
 import { gradeDecision } from './grading';
 import { applyAction, dealHand, isHandOver, runBoards } from './hand';
@@ -63,6 +62,9 @@ const IDLE = {
   error: null,
 } as const;
 
+/** The engine provider takes a pinned hand and cancels abandoned jobs; the others ignore both. */
+const engineAware = (provider: SolutionProvider) => provider as RequestAwareProvider;
+
 export const usePracticeStore = create<PracticeState>()((set, get) => {
   let ctx: HandContext | null = null;
   /** Fetched while the hero is thinking, so that feedback is instant. */
@@ -101,13 +103,15 @@ export const usePracticeStore = create<PracticeState>()((set, get) => {
     if (isHandOver(hand)) return finish(hand);
     const { node } = hand;
     if (node.toAct === hand.heroSeat) {
-      heroStrategy = provider.getHandStrategy(spotId, node.path, hand.hero);
+      heroStrategy = engineAware(provider).getHandStrategy(spotId, node.path, hand.hero, { pinHand: hand.hero });
       // `act` reports a failure; until then it must not surface as unhandled.
       heroStrategy.catch(() => {});
       set({ hand, phase: 'heroTurn', villainAction: null });
       return;
     }
-    const strategy = await provider.getHandStrategy(spotId, node.path, hand.villain);
+    const strategy = await engineAware(provider).getHandStrategy(spotId, node.path, hand.villain, {
+      pinHand: hand.hero,
+    });
     if (!alive()) return;
     assert(strategy, 'the solution has no strategy for the villain here');
     const action = node.actions[rng.weightedIndex(strategy.freqs)];
@@ -117,6 +121,7 @@ export const usePracticeStore = create<PracticeState>()((set, get) => {
 
   function deal(provider: SolutionProvider, handNumber: number): Promise<void> {
     generation++;
+    engineAware(provider).abandon?.();
     set({ phase: 'dealing', hand: null, villainAction: null, handNumber });
     return run(async (alive) => {
       const [spot] = await provider.listSpots();
@@ -125,8 +130,6 @@ export const usePracticeStore = create<PracticeState>()((set, get) => {
       ctx = { provider, spotId: spot.id, rng };
       const hand = await dealHand(ctx, get().config);
       if (!alive()) return;
-      // The engine exploits from the dealt seat; the mock ignores it.
-      useOpponentStore.getState().setHeroSeat(hand.heroSeat);
       set({ spot });
       await proceed(hand, alive);
     });
@@ -154,12 +157,27 @@ export const usePracticeStore = create<PracticeState>()((set, get) => {
         assert(ctx && heroStrategy, 'no hand in progress');
         // A failed prefetch is retried, so one hiccup doesn't strand the hand.
         const strategy = await heroStrategy.catch(() =>
-          provider.getHandStrategy(hand.node.spotId, hand.node.path, hand.hero),
+          engineAware(provider).getHandStrategy(hand.node.spotId, hand.node.path, hand.hero, {
+            pinHand: hand.hero,
+          }),
         );
         assert(strategy, 'the solution has no strategy for this hand');
         const { freqs, evs } = strategy;
         const score = gradeDecision(evs, chosen, hand.node.pot);
-        const decision: Decision = { ...score, node: hand.node, chosenId: actionId, freqs, evs };
+        // Engine answers say how exact they are; the mock has no note.
+        const note = (provider as RequestAwareProvider).noteFor?.(
+          hand.node.spotId,
+          hand.node.path,
+          hand.hero,
+        );
+        const decision: Decision = {
+          ...score,
+          node: hand.node,
+          chosenId: actionId,
+          freqs,
+          evs,
+          ...note,
+        };
         const next = await applyAction(ctx, hand, actionId);
         if (!alive()) return;
         const played = { ...next, decisions: [...next.decisions, decision] };
@@ -180,6 +198,7 @@ export const usePracticeStore = create<PracticeState>()((set, get) => {
     },
     quit() {
       generation++;
+      if (ctx) engineAware(ctx.provider).abandon?.();
       set({ ...IDLE });
     },
     resetStats: () => set({ history: EMPTY_HISTORY }),

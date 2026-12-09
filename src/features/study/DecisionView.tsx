@@ -1,4 +1,5 @@
 import type { MatrixSelection } from '@/core';
+import { useSolveProgress } from '@/engine';
 import type { ActionPath, NodeState } from '@/solutions';
 import { buildFilterSpec } from './filterSpec';
 import { MatrixArea } from './MatrixArea';
@@ -26,6 +27,7 @@ export function DecisionView({
   );
   const categories = useStudyStore((s) => s.categories);
   const inputs = { selection, search, street: node.street };
+  const progress = useSolveProgress(node.spotId, node.path);
 
   return (
     <div className="flex min-h-0 flex-1 gap-2">
@@ -37,6 +39,7 @@ export function DecisionView({
         uncategorizedSpec={buildFilterSpec(inputs)}
         onSelection={onSelection}
         onPath={onPath}
+        progress={progress}
       />
     </div>
   );
