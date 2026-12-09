@@ -11,6 +11,13 @@ Decided with the user (2026-12-08), not reopened here:
 - **App wiring: replace the mock on desktop.** Study and Practice read layer D through the existing `SolutionProvider` contract in the desktop app; the browser keeps the mock. One opponent profile and one exploiting seat are active at a time.
 - **Heads-up only.** No M6.
 
+Decided with the user after the pilot (2026-12-09):
+
+- **Turn is exact.** All 48 rivers, no sampling, accepting about a minute per turn node (section 3.6). The river lookahead below the turn uses the reduced tree (0.22 bb per-hand error, half the time of the app tree).
+- **Opponent-node EVs are lazy.** The opponent's frequencies are returned first; pass 2 (section 3.5) runs afterwards and its EVs fill in when done.
+- **Approximate results are marked.** Nodes with `quality` other than exact show an "approximate" label with `se_root`; at nodes with sampled or depth-limited values the UI shows EVs for groups (matrix cells, categories, table groups) and hides single-hand EVs.
+- **Preset defaults are frozen** as in section 2.2 (labeled assumptions) and `R` is calibrated once against them. Changing a default means re-running the calibration.
+
 Words and conventions used throughout:
 
 - **Hero** is the exploiting seat (pure BR). **Opponent** is the other seat, played by the model. The user picks the exploiting seat (`SB` or `BB`); the profile describes the opponent.
@@ -208,7 +215,7 @@ A pass started at a street's entry node (first decision of the street, or the pr
 
 ### 3.5 Opponent-node EVs (pass 2)
 
-`HandStrategy.evs` at an *opponent* node needs the opponent's EV per hand per action against hero's best response, which hero's pass does not give. Pass 2 is the mirror: the opponent's hands are the queried side, hero's pure choices (stored as one byte per hand per hero node of the street, about 3 MB per street) define hero's reach, and the sweep is called with the roles swapped (hero reach as the "opponent weights"). Where the lookahead goes beyond the street, the stored choices of later streets do not exist (they depend on the dealt cards), so pass 2 re-solves each sampled later board with a joint pass (hero BR bottom-up for that board, then the opponent's values top-down); cost about 2-3 times pass 1. Pass 2 runs only when the queried node is an opponent node; hero nodes (the only ones Practice grades) never pay for it. See section 9 (decision 2).
+`HandStrategy.evs` at an *opponent* node needs the opponent's EV per hand per action against hero's best response, which hero's pass does not give. Pass 2 is the mirror: the opponent's hands are the queried side, hero's pure choices (stored as one byte per hand per hero node of the street, about 3 MB per street) define hero's reach, and the sweep is called with the roles swapped (hero reach as the "opponent weights"). Where the lookahead goes beyond the street, the stored choices of later streets do not exist (they depend on the dealt cards), so pass 2 re-solves each sampled later board with a joint pass (hero BR bottom-up for that board, then the opponent's values top-down); cost about 2-3 times pass 1. Pass 2 runs only when the queried node is an opponent node; hero nodes (the only ones Practice grades) never pay for it. Decided: pass 2 runs lazily after the frequencies are returned (section 0); at a turn opponent node it takes about 2-3 minutes.
 
 ### 3.6 Chance sampling and the depth plan
 
@@ -261,11 +268,11 @@ The flop tree has 24 fold and 25 equity leaves in this spot (the 3-bet pot has 1
 | Queried street | Betting expanded | Cards | Leaf | Tree below the queried street | Target | Expected (burst / sustained) |
 |---|---|---|---|---|---|---|
 | River | river, app tree | none to deal | showdown | none | 0.3 s | 0.15-0.23 s: met |
-| Turn | turn, app tree | 4 sampled rivers (K=4), split-sample choice (below) | showdown | river: bets 66% and pot, at most one pot raise (0.22 bb per-hand error) | 2 s | about 4 s / 8-10 s: **not met** |
+| Turn | turn, app tree | all 48 rivers (exact, no sampling) | showdown | river: bets 66% and pot, at most one pot raise (0.22 bb per-hand error) | 2 s (waived by the user) | about 50 s sustained (measured 49.6 s), less in burst: **not met, accepted** |
 | Flop | flop, app tree | 49 turns x 2 sampled rivers, 0.5% mass pruning | equity x `R_flop` over the runout | none (flop is depth-limited) | 10 s | about 3-5 s / 8-12 s: met in burst |
 | Preflop | preflop tree | none | layer A equity x `R_pre` | none | none set | under 0.3 s (estimate) |
 
-Where the turn target fails and why: each of 4 rivers is a full river street (about 25 showdown and 25 fold leaves per turn leaf), 19 turn leaves, and 13.5 ms per showdown leaf at 2.8x parallel scaling. The cheapest fixes with numbers: K=2 halves the time (about 2 s burst) but raises the per-hand error from 4.1 to 6.8 bb; the tree "bet 66% only" at K=4 takes 1.8 s but has a 3.6 bb tree error on top; equity leaves at the turn take 0.7 s (K=4) or 5.8 s (exact) but lose most of the exploitation value (6.1 bb per-hand error). **None reaches 2 s with per-hand errors below 3 bb on this machine.** The spec therefore sets the turn default at K=4 and the reduced river tree (about 4 s) and leaves the trade-off to the user (section 9, decision 1).
+Where the turn target fails and why: each of 4 rivers is a full river street (about 25 showdown and 25 fold leaves per turn leaf), 19 turn leaves, and 13.5 ms per showdown leaf at 2.8x parallel scaling. The cheapest fixes with numbers: K=2 halves the time (about 2 s burst) but raises the per-hand error from 4.1 to 6.8 bb; the tree "bet 66% only" at K=4 takes 1.8 s but has a 3.6 bb tree error on top; equity leaves at the turn take 0.7 s (K=4) or 5.8 s (exact) but lose most of the exploitation value (6.1 bb per-hand error). **None reaches 2 s with per-hand errors below 3 bb on this machine.** The user chose an exact turn (section 0): all 48 rivers with the reduced river tree, about 50 s per turn node sustained. Split-sample selection (below) is then unused at the turn; it stays specified for any later sampled pass. Because a turn node takes about a minute, the app starts solving a hero turn node as soon as it can be reached (Practice: when the turn card is dealt; Study: when the user navigates to it), shows progress, and cancels the job (`engine_decide_cancel`) when the user leaves the node.
 
 **Split-sample selection (design, to remove the upward bias).** Partition the sampled rivers into two halves A and B (alternate indices). Hero's action per hand is chosen as the argmax of the half-A values; the reported EV of the chosen action comes from half B; then the roles swap and the two results are averaged. Cost equals one pass over all K samples (each half is evaluated once per role, but both halves exist anyway), noise per choice rises (K/2 samples decide), and the bias goes to 0 by construction. The best-response tests check the mean root EV over 8 seeds against the exact reference within 2 standard errors.
 
@@ -618,7 +625,7 @@ pub struct Sampling {
 }
 
 impl Sampling {
-    /// The chosen plan of SPEC_D 3.6 for a queried street: river exact; turn K = 4 rivers with the
+    /// The chosen plan of SPEC_D 3.6 for a queried street: river exact; turn all 48 rivers with the
     /// reduced river tree; flop 2 rivers per turn card for the equity leaves with 0.5% pruning;
     /// preflop unused.
     pub fn plan(street: Street, seed: u64) -> Sampling { todo!() }   // stub
@@ -927,7 +934,7 @@ Assumptions (labeled again so none hides): every opponent parameter default (2.2
 
 Risks:
 
-1. **Depth limits undervalue exploitation after the flop.** Flop and preflop nodes value the future by equity times `R`. `R` can correct how much equity a class realises, but it cannot represent that hero's later betting wins extra against an exploitable opponent. On the pilot turn spot the leaf-equity value was far below the full-lookahead value against the exploitable pilot opponent (3.6 table). The effect shrinks as the opponent gets less exploitable, and the calibration run reports it per archetype, but the preflop and flop recommendations will lean toward realising equity and away from bluffing lines that only pay off later. Decision 1.
+1. **Depth limits undervalue exploitation after the flop.** Flop and preflop nodes value the future by equity times `R`. `R` can correct how much equity a class realises, but it cannot represent that hero's later betting wins extra against an exploitable opponent. On the pilot turn spot the leaf-equity value was far below the full-lookahead value against the exploitable pilot opponent (3.6 table). The effect shrinks as the opponent gets less exploitable, and the calibration run reports it per archetype, but the preflop and flop recommendations will lean toward realising equity and away from bluffing lines that only pay off later.
 2. **Chance sampling is biased upward at hero decisions, and per-hand noise is large.** Choosing the best action per hand on the same samples that value it overestimates the best action (measured, 3.6). Per-hand EV errors of several bb at the sample sizes that fit the time targets make single-hand EV readings unreliable, though aggregates (matrix cells, categories) are far better. Split-sample selection (3.6) removes the bias, not the noise.
 3. **`R = 1` until the calibration run.** Preflop and flop leaf values are then plain equity (4.2).
 4. **The best response is only as good as the model.** Against an unbalanced model BR is extreme: it bluffs or folds whole classes of hands (a pure strategy), and it will exploit artifacts of the model's rules (for instance the surrogate "bluffs from the weakest hands", 2.4) that no real player has. Read results as "what beats this model", not as advice.
@@ -940,10 +947,4 @@ Risks:
 
 ## 9. Decisions for the user
 
-These are not decided here.
-
-1. **Depth plan and its cost.** The spec proposes: river exact (app tree); turn with the app tree on the turn, the reduced river tree below it and 4 sampled rivers (about 4 s burst, 8-10 s sustained; 0.2 bb tree error, 4 bb per-hand sampling error); flop and preflop depth-limited to equity leaves with `R`. The alternatives are an exact turn (a minute or more), K=8 or 16 at the turn (7-30 s, per-hand error 2.6 or 1.7 bb), or turn betting expanded at the flop (over an hour). Which latency is acceptable in Study (a node that takes 5-15 s) and in Practice (grading must feel instant: the villain's action needs no solve, the hero grade needs one pass per hero decision)?
-2. **Opponent-node EVs.** Compute them (2-3x cost), compute them lazily after the frequencies appear, or show opponent nodes with frequencies only?
-3. **Accuracy shown to the user.** Sampled and depth-limited nodes carry a quality code. Should the UI mark them (a small "approximate" label with the standard error), and should per-hand EVs at sampled nodes be hidden in favour of group aggregates?
-4. **The defaults of section 2.2.** They are the author's guesses; the user may want to set the five rows to a view of heads-up PLO populations before they ship as presets.
-5. **Calibration run.** The `R` calibration takes hours on this machine and has to be re-run if any default of 2.2 changes (R depends on the archetype's policy). Accept re-running it per release, or make the archetypes fixed before calibrating?
+Resolved with the user on 2026-12-09 (recorded in section 0): exact turn (all 48 rivers, reduced river tree); lazy opponent-node EVs; approximate nodes marked, with group EVs instead of single-hand EVs at sampled or depth-limited nodes; preset defaults frozen and `R` calibrated once. Still open: none.
