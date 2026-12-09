@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseHand } from '@/core';
 import { DEFAULT_CONFIG } from '@/features/practice/drills';
 import { usePracticeStore } from '@/features/practice/usePracticeStore';
@@ -31,6 +31,7 @@ function fakeEngine() {
   const aborted: boolean[] = [];
   const pending: (() => void)[] = [];
   let hold = false;
+  let holdAll = false;
   const client: EngineClient = {
     ...engineUnavailable,
     available: true,
@@ -62,7 +63,7 @@ function fakeEngine() {
           reach: new Float32Array(n).fill(1),
         },
       };
-      if (hold && request.wantOpponentEvs) {
+      if (holdAll || (hold && request.wantOpponentEvs)) {
         await new Promise<void>((resolve, reject) => {
           pending.push(resolve);
           signal?.addEventListener('abort', () => {
@@ -79,6 +80,7 @@ function fakeEngine() {
     calls,
     aborted,
     holdEvs: () => (hold = true),
+    holdAll: () => (holdAll = true),
     release: () => pending.splice(0).forEach((r) => r()),
   };
 }
@@ -197,8 +199,35 @@ describe('the engine provider', () => {
 });
 
 describe('Practice on the engine provider', () => {
+  it('pins the hero hand and cancels the job when the hand is abandoned', async () => {
+    const { client, calls, aborted, holdAll } = fakeEngine();
+    holdAll();
+    const provider = createEngineProvider(client);
+    const hero = HANDS[0]!.hand;
+    const waiting = provider.getHandStrategy('hu-100', [], hero, { pinHand: hero });
+    const failed = expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+    await Promise.resolve();
+    expect(calls[0]!.pinHand).toBe(comboOfHand(hero));
+    provider.abandon?.();
+    await failed;
+    expect(aborted).toHaveLength(1);
+    provider.dispose();
+  });
+
+  it('abandons the engine jobs when the session ends', async () => {
+    const provider = createEngineProvider(fakeEngine().client);
+    const abandon = vi.spyOn(provider, 'abandon');
+    const state = () => usePracticeStore.getState();
+    state().quit();
+    state().setConfig({ ...DEFAULT_CONFIG, seed: 3 });
+    await state().startSession(provider);
+    state().quit();
+    expect(abandon).toHaveBeenCalled();
+    provider.dispose();
+  });
+
   it('deals, lets the villain act, grades by the engine EVs, and keeps grading after a mistake', async () => {
-    const { client } = fakeEngine();
+    const { client, calls } = fakeEngine();
     const provider = createEngineProvider(client);
     const state = () => usePracticeStore.getState();
     state().quit();
@@ -222,6 +251,8 @@ describe('Practice on the engine provider', () => {
     expect(decisions.length).toBe(graded);
     expect(decisions[0]!.evs.length).toBe(decisions[0]!.node.actions.length);
     expect(decisions.every((d) => d.quality !== undefined)).toBe(true);
+    // Every grading request pinned the dealt hero hand.
+    expect(calls.some((c) => c.pinHand !== undefined)).toBe(true);
     provider.dispose();
     state().quit();
   });

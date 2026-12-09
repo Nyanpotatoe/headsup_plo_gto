@@ -542,6 +542,8 @@ export interface DecideRequest {
   wantOpponentEvs?: boolean;
   /** Run the street's best-response pass even at an opponent node (prefetch for the hero nodes after it). */
   solveStreet?: boolean;
+  /** Practice: this combo id keeps its reach through every hero action on the path (SPEC_D 0). */
+  pinHand?: number;
   /** Share of the job done, 0..1, polled while it runs. */
   onProgress?: (progress: number) => void;
 }

@@ -32,6 +32,7 @@ async function decide(request: DecideRequest, signal?: AbortSignal) {
       wantEquity: request.wantEquity ?? false,
       wantOpponentEvs: request.wantOpponentEvs ?? false,
       solveStreet: request.solveStreet ?? false,
+      pinHand: request.pinHand ?? null,
       requestId,
     });
     return decodeDecide(buffer);

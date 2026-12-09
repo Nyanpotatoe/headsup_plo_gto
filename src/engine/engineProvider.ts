@@ -80,6 +80,9 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
 
   const notify = () => listeners.forEach((l) => l());
 
+  /** A pinned answer differs from the plain one in its reach column, so it is kept apart. */
+  const cacheKey = (shown: string, pin?: number) => (pin === undefined ? shown : `${shown}#${pin}`);
+
   function reset(): void {
     epoch++;
     cache.clear();
@@ -99,8 +102,15 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
   // ---- jobs --------------------------------------------------------------------------------
 
   /** `channel` holds the job until it asks for something else (`retain`) or is cancelled. */
-  function start(spotId: string, path: ActionPath, mode: Mode, holder: string): Promise<Entry> {
-    const nodeKey = progressKey(spotId, path);
+  function start(
+    spotId: string,
+    path: ActionPath,
+    mode: Mode,
+    holder: string,
+    pin?: number,
+  ): Promise<Entry> {
+    const shown = progressKey(spotId, path);
+    const nodeKey = cacheKey(shown, pin);
     const jobKey = `${mode}|${nodeKey}`;
     const existing = jobs.get(jobKey);
     if (existing) {
@@ -120,8 +130,9 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
           profile,
           wantOpponentEvs: mode === 'evs',
           solveStreet: mode === 'street',
+          pinHand: pin,
           onProgress: (p) => {
-            if (!stale(myEpoch)) setSolveProgress(nodeKey, p);
+            if (!stale(myEpoch)) setSolveProgress(shown, p);
           },
         },
         controller.signal,
@@ -145,7 +156,7 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
       })
       .finally(() => {
         if (jobs.get(jobKey)?.controller === controller) jobs.delete(jobKey);
-        if (!stale(myEpoch)) setSolveProgress(nodeKey, null);
+        if (!stale(myEpoch)) setSolveProgress(shown, null);
       });
     // A job nobody waits for any more is cancelled; its rejection is then not an error.
     promise.catch(() => {});
@@ -184,8 +195,9 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
     path: ActionPath,
     channel: string | undefined,
     wantEvs: boolean,
+    pin?: number,
   ): Promise<Entry> {
-    const nodeKey = progressKey(spotId, path);
+    const nodeKey = cacheKey(progressKey(spotId, path), pin);
     const holder = channel ?? '*';
     const node = nodeAt(getSpot(spotId), path);
     if (node.toAct === null) throw new Error('This node has no decision to solve.');
@@ -197,11 +209,11 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
       const myEpoch = epoch;
       try {
         let found = cache.get(nodeKey);
-        if (!found) found = await start(spotId, path, 'node', holder);
+        if (!found) found = await start(spotId, path, 'node', holder, pin);
         if (opponentActs && !found.evsReady && evsJob) {
-          void start(spotId, path, 'evs', holder).catch(() => {});
+          void start(spotId, path, 'evs', holder, pin).catch(() => {});
         } else if (opponentActs && !found.solved && channel === undefined) {
-          void start(spotId, path, 'street', holder).catch(() => {});
+          void start(spotId, path, 'street', holder, pin).catch(() => {});
         }
         return cache.get(nodeKey) ?? found;
       } catch (error) {
@@ -216,11 +228,12 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
     spotId: string,
     path: ActionPath,
     wantEvs: boolean,
+    pin: number | undefined,
     build: (found: Entry) => Promise<T> | T,
   ): Promise<T> {
     const check = open(channel);
     try {
-      const found = await entry(spotId, path, channel, wantEvs);
+      const found = await entry(spotId, path, channel, wantEvs, pin);
       check();
       const out = await build(found);
       check();
@@ -289,8 +302,12 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
       listeners.add(listener);
       return () => void listeners.delete(listener);
     },
+    abandon() {
+      retain('*', []);
+    },
     noteFor(spotId, path, hand) {
-      const found = cache.get(progressKey(spotId, path));
+      const shown = progressKey(spotId, path);
+      const found = cache.get(cacheKey(shown, comboOfHand(hand))) ?? cache.get(shown);
       if (!found) return undefined;
       const { acting, actions, quality, seRoot } = found.result;
       const { classOf } = classMap(found.node.board);
@@ -323,7 +340,7 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
     },
     getStrategy(spotId, path, query: FilteredStrategyQuery = {}) {
       const { channel, filterSpec, handFilter, limit } = query;
-      return answer(channel, spotId, path, true, async (found): Promise<NodeStrategy> => {
+      return answer(channel, spotId, path, true, undefined, async (found): Promise<NodeStrategy> => {
         let hands = await handsOf(found);
         const { board } = found.node;
         if (filterSpec) {
@@ -343,7 +360,7 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
       });
     },
     getMatrix(spotId, path, selection: MatrixSelection, options?: RequestOptions) {
-      return answer(options?.channel, spotId, path, true, (found): MatrixStats => {
+      return answer(options?.channel, spotId, path, true, undefined, (found): MatrixStats => {
         const { acting, actions } = found.result;
         found.matrixSource ??= {
           freqs: Float64Array.from(acting.freqs),
@@ -362,7 +379,7 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
     },
     /** Any hand the board allows, including ones that reach the node rarely or never. */
     getHandStrategy(spotId, path, hand: Hand, options?: RequestOptions) {
-      return answer(options?.channel, spotId, path, false, (found): HandStrategy | null => {
+      return answer(options?.channel, spotId, path, false, options?.pinHand && comboOfHand(options.pinHand), (found): HandStrategy | null => {
         const { acting, actions } = found.result;
         const id = comboOfHand(hand);
         let low = 0;
@@ -390,7 +407,7 @@ export function createEngineProvider(client: EngineClient): EngineProvider {
      * drill dealt from it gets realistic hands; a node's own `weight`s carry the range forward instead.
      */
     async getRange(spotId, path, player, options?: RequestOptions) {
-      return answer(options?.channel, spotId, path, false, async (found) => {
+      return answer(options?.channel, spotId, path, false, undefined, async (found) => {
         const acting = playerOf(found) === player;
         const side = acting
           ? { index: found.result.acting.index, reach: found.result.acting.reach }

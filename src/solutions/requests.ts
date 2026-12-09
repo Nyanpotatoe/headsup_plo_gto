@@ -13,6 +13,11 @@ import type {
 export interface RequestOptions {
   /** A newer request on the same channel supersedes this one, which then rejects. */
   channel?: string;
+  /**
+   * Practice: the hero's hand. The engine keeps its reach through the hero's actions so it can still be
+   * graded after a mistake (SPEC_D 0). Study never sets it.
+   */
+  pinHand?: Hand;
 }
 
 export interface FilteredStrategyQuery extends StrategyQuery, RequestOptions {
@@ -59,6 +64,8 @@ export interface RequestAwareProvider extends SolutionProvider {
   cancel?(channel: string): void;
   /** The note on an answer already fetched with `getHandStrategy`; undefined if there is none. */
   noteFor?(spotId: string, path: ActionPath, hand: Hand): AnswerNote | undefined;
+  /** Cancels the engine jobs started without a channel (Practice): the hand they served was abandoned. */
+  abandon?(): void;
   /** Calls `listener` when answers already given may have changed (new opponent, EVs arrived). */
   subscribe?(listener: () => void): () => void;
 }
