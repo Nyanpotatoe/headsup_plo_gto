@@ -9,8 +9,17 @@ use crate::{
     rng,
     runout::{self, RunoutFeatures, RunoutOptions},
     table::{self, dequantize, Row},
+    decide::{
+        br::{self, BrConfig, NodeResult, PreflopData, Sampling},
+        opponent::{preflop_ranking, ProfileModel},
+        realization::Realization,
+        tree, Archetype, Profile, Seat, NUM_PARAMS,
+    },
     Tally,
 };
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 /// Complete boards sampled for a preflop analysis.
 const PREFLOP_BOARDS: usize = 2000;
@@ -22,6 +31,101 @@ pub struct Engine {
     rows: Vec<Row>,
     /// Dequantized `eq_random` per class, the ranking behind `top_range`.
     eq_random: Vec<f64>,
+    realization: Realization,
+    cache: Mutex<Cache>,
+}
+
+/// Seed of every sampled pass (SPEC_D 5.2).
+const DECIDE_SEED: u64 = 1;
+/// Byte limit of the layer D result cache (SPEC_D 5.2).
+const CACHE_BYTES: usize = 192 << 20;
+const WIRE_MAGIC: u32 = 0x4443_5048;
+
+/// Request validated at the boundary; errors, never panics.
+pub struct DecideRequest {
+    pub spot_id: String,
+    pub path: Vec<String>,
+    pub exploiting: Seat,
+    /// `NUM_PARAMS` values, the order of `decide::PARAM_NAMES`.
+    pub params: Vec<f32>,
+    /// For the realisation factors; part of the cache key.
+    pub archetype: Archetype,
+    /// Equity of the queried node; honoured when the street is solved, not for a cached street.
+    pub want_equity: bool,
+    /// Opponent-node EVs (pass 2, SPEC_D 3.5): false answers frequencies first with NaN EVs.
+    pub want_opponent_evs: bool,
+}
+
+/// `(profile hash, archetype, seat, spot, street entry path)`: one entry holds every node of a street.
+type StreetKey = (u64, u8, u8, String);
+
+struct StreetEntry {
+    nodes: Vec<Arc<NodeResult>>,
+    bytes: usize,
+    tick: u64,
+}
+
+/// LRU by bytes over solved streets.
+struct Cache {
+    map: HashMap<StreetKey, StreetEntry>,
+    bytes: usize,
+    limit: usize,
+    tick: u64,
+}
+
+fn node_bytes(n: &NodeResult) -> usize {
+    4 * (n.hands.len() * (2 + 2 * n.actions.len() + 1) + n.other_hands.len() * 2)
+}
+
+impl Cache {
+    fn new(limit: usize) -> Cache {
+        Cache { map: HashMap::new(), bytes: 0, limit, tick: 0 }
+    }
+    fn get(&mut self, key: &StreetKey) -> Option<Vec<Arc<NodeResult>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(key).map(|e| {
+            e.tick = tick;
+            e.nodes.clone()
+        })
+    }
+    fn put(&mut self, key: StreetKey, nodes: Vec<Arc<NodeResult>>) {
+        self.tick += 1;
+        let bytes = nodes.iter().map(|n| node_bytes(n)).sum();
+        if let Some(old) = self.map.insert(key.clone(), StreetEntry { nodes, bytes, tick: self.tick }) {
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        while self.bytes > self.limit && self.map.len() > 1 {
+            let oldest = self.map.iter().filter(|(k, _)| **k != key).min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone());
+            let Some(k) = oldest else { break };
+            self.bytes -= self.map.remove(&k).map_or(0, |e| e.bytes);
+        }
+    }
+}
+
+/// The street a decision path belongs to: everything up to its last board step.
+fn entry_path(path: &[String]) -> &[String] {
+    path.iter().rposition(|s| tree::is_board_step(s)).map_or(&path[..0], |i| &path[..=i])
+}
+
+fn encode(r: &NodeResult) -> Vec<u8> {
+    let (n, m, a) = (r.hands.len(), r.other_hands.len(), r.actions.len());
+    let mut out = Vec::with_capacity(48 + 4 * (n * (3 + 2 * a) + 2 * m));
+    for v in [WIRE_MAGIC, 1, a as u32, n as u32, m as u32, u32::from(r.quality)] {
+        out.extend(v.to_le_bytes());
+    }
+    for v in [r.summary_ev, r.total_combos, r.se_root] {
+        out.extend(v.to_le_bytes());
+    }
+    r.hands.iter().for_each(|v| out.extend(v.to_le_bytes()));
+    for part in [&r.reach, &r.freqs, &r.evs, &r.equity] {
+        part.iter().for_each(|v| out.extend(v.to_le_bytes()));
+    }
+    // The other seat's hands and reach follow (the range of `getRange`).
+    r.other_hands.iter().for_each(|v| out.extend(v.to_le_bytes()));
+    r.other_reach.iter().for_each(|v| out.extend(v.to_le_bytes()));
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,8 +170,80 @@ impl Engine {
             return Err(format!("table must hold {CLASSES} rows in class order"));
         }
         let classes = canon::enumerate();
-        let eq_random = rows.iter().map(|r| dequantize(r.eq_random_hu)).collect();
-        Ok(Engine { eval: Evaluator::new(), classes, rows, eq_random })
+        let eq_random: Vec<f64> = rows.iter().map(|r| dequantize(r.eq_random_hu)).collect();
+        let tiers: Vec<[f64; 6]> = rows.iter().map(|r| r.eq_vs_t.map(dequantize)).collect();
+        // Already installed by an earlier engine in this process: the data is the same, so ignore it.
+        br::install_preflop(PreflopData::new(preflop_ranking(&eq_random, &classes), &eq_random, &tiers, &classes));
+        let mut realization = Realization::load(include_str!("../data/realization.json"))?;
+        realization.set_hand_equities(&eq_random, &classes);
+        Ok(Engine { eval: Evaluator::new(), classes, rows, eq_random, realization, cache: Mutex::new(Cache::new(CACHE_BYTES)) })
+    }
+
+    /// Best response at a node (SPEC_D 5) in the wire format of SPEC_D 5.3. One pass fills the cache for
+    /// the whole street; `cancel` stops a running pass, `progress` reports its share done (0..1).
+    pub fn decide(&self, request: &DecideRequest, cancel: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Result<Vec<u8>, String> {
+        let spot = tree::spot(&request.spot_id)?;
+        let node = tree::node_at(&spot, &request.path)?;
+        if node.to_act.is_none() {
+            return Err("the node is not a decision node".into());
+        }
+        if request.params.len() != NUM_PARAMS {
+            return Err(format!("expected {NUM_PARAMS} profile values, got {}", request.params.len()));
+        }
+        let model = ProfileModel { profile: Profile::from_slice(&request.params)? };
+        let hash = model.profile.hash();
+        let key = |path: &[String]| -> StreetKey {
+            (hash, request.archetype as u8, request.exploiting.index() as u8, format!("{}|{}", spot.id, entry_path(path).join(".")))
+        };
+        let lock = || self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let find = |path: &[String]| lock().get(&key(path)).and_then(|v| v.into_iter().find(|r| r.path == path));
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1));
+        let mut config = BrConfig {
+            exploiting: request.exploiting,
+            threads,
+            sampling: Sampling::plan(node.street, DECIDE_SEED),
+            want_equity: false,
+            want_opponent_evs: false,
+            archetype: request.archetype,
+        };
+        // Earlier streets first (a path pasted from outside, e.g. Practice, may have none cached): each one's
+        // last decision node feeds the next street's reaches, and caching them spares a re-solve per request.
+        let boards: Vec<usize> = (0..request.path.len()).filter(|&i| tree::is_board_step(&request.path[i])).collect();
+        let stages = boards.len() + 1;
+        let staged = |stage: usize| move |p: f32| progress((stage as f32 + p) / stages as f32);
+        // Frequencies at an opponent node do not need the best response: answer them at once; the
+        // street's pass (and with it pass 2) runs when the client asks for the EVs.
+        if !request.want_opponent_evs && node.to_act == Some(request.exploiting.other()) && lock().get(&key(&request.path)).is_none() {
+            return Ok(encode(&br::opponent_node(&spot, &request.path, &model, &config)?));
+        }
+        let mut street = None;
+        for (stage, end) in boards.iter().map(|&i| i.saturating_sub(1)).chain([request.path.len()]).enumerate() {
+            let path = &request.path[..end];
+            street = lock().get(&key(path));
+            if street.is_some() {
+                continue;
+            }
+            let street_node = tree::node_at(&spot, path)?;
+            config.sampling = Sampling::plan(street_node.street, DECIDE_SEED);
+            config.want_equity = request.want_equity && stage + 1 == stages;
+            let solved = br::solve_street(&spot, path, &model, &self.realization, &config, &|p| find(p), cancel, &staged(stage))?;
+            let nodes: Vec<Arc<NodeResult>> = solved.into_iter().map(Arc::new).collect();
+            lock().put(key(path), nodes.clone());
+            street = Some(nodes);
+        }
+        let mut street = street.unwrap_or_default();
+        let queried = |nodes: &[Arc<NodeResult>]| nodes.iter().find(|r| r.path == request.path).cloned().ok_or("the node is not in its street's result".to_string());
+        let mut result = queried(&street)?;
+        // Opponent-node EVs are NaN until pass 2.
+        if request.want_opponent_evs && result.acting != request.exploiting && result.summary_ev.is_nan() {
+            config.want_opponent_evs = true;
+            let owned: Vec<NodeResult> = street.iter().map(|r| (**r).clone()).collect();
+            let done = br::solve_opponent_evs(&spot, &request.path, &model, &self.realization, &config, &owned, cancel, progress)?;
+            street = done.into_iter().map(Arc::new).collect();
+            lock().put(key(&request.path), street.clone());
+            result = queried(&street)?;
+        }
+        Ok(encode(&result))
     }
 
     /// Panics on an invalid hand; see `try_preflop`.
@@ -276,5 +452,128 @@ mod tests {
         nan[0] = f32::NAN;
         assert!(e.try_analyze(AAKK, &[], &nan, 1).is_err());
         assert!(e.try_preflop([5, 5, 6, 7]).is_err());
+    }
+
+    fn request(seat: Seat, path: &[&str]) -> DecideRequest {
+        DecideRequest {
+            spot_id: "hu-100".into(),
+            path: path.iter().map(|s| s.to_string()).collect(),
+            exploiting: seat,
+            params: Profile::preset(Archetype::Tag).params.to_vec(),
+            archetype: Archetype::Tag,
+            want_equity: false,
+            want_opponent_evs: false,
+        }
+    }
+
+    #[test]
+    fn invalid_decide_requests_are_errors() {
+        let e = engine();
+        let (never, quiet) = (AtomicBool::new(false), |_: f32| {});
+        let go = |r: &DecideRequest| e.decide(r, &never, &quiet);
+        let mut r = request(Seat::Sb, &[]);
+        r.spot_id = "nope".into();
+        assert!(go(&r).is_err());
+        assert!(go(&request(Seat::Sb, &["zz"])).is_err(), "unknown action");
+        assert!(go(&request(Seat::Sb, &["f"])).is_err(), "terminal node");
+        let mut r = request(Seat::Sb, &[]);
+        r.params.pop();
+        assert!(go(&r).is_err(), "short profile");
+        let mut r = request(Seat::Sb, &[]);
+        r.params[0] = f32::NAN;
+        assert!(go(&r).is_err(), "non-finite parameter");
+        r.params[0] = 5.0;
+        assert!(go(&r).is_err(), "parameter out of range");
+    }
+
+    fn u32_at(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn decide_answers_the_wire_format_and_caches_the_street() {
+        let e = engine();
+        let (never, quiet) = (AtomicBool::new(false), |_: f32| {});
+        let bytes = e.decide(&request(Seat::Sb, &[]), &never, &quiet).unwrap();
+        let (a, n, m) = (u32_at(&bytes, 8) as usize, u32_at(&bytes, 12) as usize, u32_at(&bytes, 16) as usize);
+        assert_eq!(u32_at(&bytes, 0), WIRE_MAGIC);
+        assert_eq!(u32_at(&bytes, 4), 1);
+        assert_eq!(u32_at(&bytes, 20), 2, "preflop is depth-limited");
+        assert!(a >= 3 && n == HANDS && m == HANDS);
+        assert_eq!(bytes.len(), 48 + 4 * (n * (3 + 2 * a) + 2 * m));
+        let freqs = 48 + 8 * n;
+        let sum: f32 = (0..a).map(|i| f32::from_le_bytes(bytes[freqs + 4 * i..freqs + 4 * i + 4].try_into().unwrap())).sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        // Every preflop node is in the cache now: a second node of the street needs no new pass.
+        let cached = e.cache.lock().unwrap().map.len();
+        let again = e.decide(&request(Seat::Sb, &[]), &never, &quiet).unwrap();
+        assert_eq!(again, bytes);
+        assert_eq!(e.cache.lock().unwrap().map.len(), cached);
+    }
+
+    #[test]
+    fn opponent_evs_arrive_with_pass_two() {
+        let e = engine();
+        let (never, quiet) = (AtomicBool::new(false), |_: f32| {});
+        let evs_at = |b: &[u8]| {
+            let (a, n) = (u32_at(b, 8) as usize, u32_at(b, 12) as usize);
+            let at = 48 + 8 * n + 4 * n * a;
+            f32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+        };
+        // BB exploits, so the SB root is an opponent node.
+        let mut r = request(Seat::Bb, &[]);
+        let first = e.decide(&r, &never, &quiet).unwrap();
+        assert!(evs_at(&first).is_nan());
+        r.want_opponent_evs = true;
+        let second = e.decide(&r, &never, &quiet).unwrap();
+        assert!(!evs_at(&second).is_nan());
+        assert_eq!(&first[..20], &second[..20]);
+        // The shortcut answers with the same reach and frequencies as the street's pass.
+        let (a, n) = (u32_at(&first, 8) as usize, u32_at(&first, 12) as usize);
+        let freqs = 48 + 4 * n..48 + 8 * n + 4 * n * a;
+        assert_eq!(first[freqs.clone()], second[freqs]);
+    }
+
+    #[test]
+    fn cache_evicts_the_least_recently_used_street() {
+        let node = |n: usize| {
+            Arc::new(NodeResult {
+                path: vec![],
+                actions: vec!["f".into()],
+                acting: Seat::Sb,
+                hands: vec![0; n],
+                reach: vec![1.0; n],
+                freqs: vec![1.0; n],
+                evs: vec![0.0; n],
+                equity: vec![f32::NAN; n],
+                other_hands: vec![],
+                other_reach: vec![],
+                summary_ev: 0.0,
+                total_combos: 0.0,
+                se_root: 0.0,
+                quality: 0,
+            })
+        };
+        let key = |i: u64| (i, 0u8, 0u8, String::new());
+        let one = node_bytes(&node(100));
+        let mut c = Cache::new(2 * one);
+        c.put(key(1), vec![node(100)]);
+        c.put(key(2), vec![node(100)]);
+        assert!(c.get(&key(1)).is_some());
+        c.put(key(3), vec![node(100)]);
+        assert!(c.get(&key(2)).is_none() && c.get(&key(1)).is_some() && c.get(&key(3)).is_some());
+        assert!(c.bytes <= 2 * one);
+    }
+
+    #[test]
+    fn a_flop_request_solves_and_caches_the_earlier_street() {
+        let e = engine();
+        let (never, quiet) = (AtomicBool::new(false), |_: f32| {});
+        let bytes = e.decide(&request(Seat::Sb, &["c", "x", "board:Jh7h4d", "x"]), &never, &quiet).unwrap();
+        // The SB limp is not its best response for most hands, yet its whole range reaches the flop.
+        assert_eq!(u32_at(&bytes, 12) as usize, 211_876);
+        let reach = 48 + 4 * 211_876;
+        assert!((0..211_876).all(|i| f32::from_le_bytes(bytes[reach + 4 * i..reach + 4 * i + 4].try_into().unwrap()) == 1.0));
+        assert!(e.cache.lock().unwrap().map.keys().any(|k| k.3 == "hu-100|"), "the preflop street is cached");
     }
 }

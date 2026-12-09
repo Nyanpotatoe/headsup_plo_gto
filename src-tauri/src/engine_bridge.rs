@@ -1,4 +1,4 @@
-//! Engine commands for the desktop app: `init` loads the table, the shell registers the four commands.
+//! Engine commands for the desktop app: `init` loads the table, the shell registers the commands.
 //! Payloads mirror `src/engine/types.ts`.
 //!
 //! `engine_analyze` takes a raw binary body (270,725 little-endian f32 weights, indexed by combo
@@ -6,17 +6,38 @@
 //! comma-separated decimal, code = rank * 4 + suit. `engine_top_range` answers with raw bytes of
 //! the same f32 layout.
 
-use plo4_engine::api::{Analysis, Engine};
+use plo4_engine::api::{Analysis, DecideRequest, Engine};
 use plo4_engine::canon::HANDS;
+use plo4_engine::decide::{Archetype, Seat};
 use plo4_engine::runout::RunoutFeatures;
 use serde::Serialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use tauri::{
     ipc::{InvokeBody, Request, Response},
     Manager, State,
 };
 
-pub struct EngineState(Result<Loaded, String>);
+pub struct EngineState(Result<Loaded, String>, Jobs);
+
+/// Running `engine_decide` jobs by the client's request id: cancel flag and progress (f32 bits).
+#[derive(Default)]
+struct Jobs(Mutex<HashMap<u64, Arc<Job>>>);
+
+#[derive(Default)]
+struct Job {
+    cancel: AtomicBool,
+    progress: AtomicU32,
+}
+
+/// Removes the job when the command ends, however it ends.
+struct JobGuard<'a>(&'a Jobs, u64);
+impl Drop for JobGuard<'_> {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
 
 struct Loaded {
     engine: Arc<Engine>,
@@ -172,6 +193,77 @@ pub async fn engine_top_range(state: State<'_, EngineState>, fraction: f64) -> R
     Ok(Response::new(range.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()))
 }
 
+fn seat(name: &str) -> Result<Seat, String> {
+    match name {
+        "SB" => Ok(Seat::Sb),
+        "BB" => Ok(Seat::Bb),
+        _ => Err(format!("exploiting seat must be SB or BB, got {name}")),
+    }
+}
+
+fn archetype(name: &str) -> Result<Archetype, String> {
+    match name {
+        "nit" => Ok(Archetype::Nit),
+        "tag" => Ok(Archetype::Tag),
+        "lag" => Ok(Archetype::Lag),
+        "station" => Ok(Archetype::Station),
+        "maniac" => Ok(Archetype::Maniac),
+        _ => Err(format!("unknown archetype {name}")),
+    }
+}
+
+/// Layer D best response (SPEC_D 5): raw response in the wire format of SPEC_D 5.3. `params` holds the
+/// 32 profile values; `want_opponent_evs` asks for pass 2 at opponent nodes. The work runs on a
+/// blocking thread; `engine_decide_cancel` and `engine_decide_progress` take the same `request_id`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn engine_decide(
+    state: State<'_, EngineState>,
+    spot_id: String,
+    path: Vec<String>,
+    exploiting_seat: String,
+    archetype_name: String,
+    params: Vec<f32>,
+    want_equity: bool,
+    want_opponent_evs: bool,
+    request_id: u64,
+) -> Result<Response, String> {
+    let engine = loaded(&state)?.engine.clone();
+    let request = DecideRequest {
+        spot_id,
+        path,
+        exploiting: seat(&exploiting_seat)?,
+        params,
+        archetype: archetype(&archetype_name)?,
+        want_equity,
+        want_opponent_evs,
+    };
+    let job = Arc::new(Job::default());
+    state.1 .0.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id, job.clone());
+    let _guard = JobGuard(&state.1, request_id);
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let progress = |p: f32| job.progress.store(p.to_bits(), Relaxed);
+        engine.decide(&request, &job.cancel, &progress)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(Response::new(bytes))
+}
+
+/// Sets the cancel flag of a running `engine_decide`; unknown ids are ignored.
+#[tauri::command]
+pub fn engine_decide_cancel(state: State<'_, EngineState>, request_id: u64) {
+    if let Some(job) = state.1 .0.lock().unwrap_or_else(|e| e.into_inner()).get(&request_id) {
+        job.cancel.store(true, Relaxed);
+    }
+}
+
+/// Share of the running job done, 0..1 (0 for unknown ids).
+#[tauri::command]
+pub fn engine_decide_progress(state: State<'_, EngineState>, request_id: u64) -> f32 {
+    state.1 .0.lock().unwrap_or_else(|e| e.into_inner()).get(&request_id).map_or(0.0, |j| f32::from_bits(j.progress.load(Relaxed)))
+}
+
 fn load(app: &tauri::App) -> Result<Loaded, String> {
     let path = |name: &str| app.path().resolve(name, tauri::path::BaseDirectory::Resource).map_err(|e| e.to_string());
     let bin = std::fs::read(path("data/static.bin")?).map_err(|e| format!("static.bin: {e}"))?;
@@ -182,5 +274,5 @@ fn load(app: &tauri::App) -> Result<Loaded, String> {
 
 /// Loads the bundled table into managed state; a failure is kept and reported by `engine_info`.
 pub fn init(app: &tauri::App) {
-    app.manage(EngineState(load(app)));
+    app.manage(EngineState(load(app), Jobs::default()));
 }

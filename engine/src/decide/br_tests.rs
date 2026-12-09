@@ -391,3 +391,18 @@ fn ancestor_passes_run_when_the_parents_are_missing() {
     // Hero (SB) never limps in its best response, so this line carries no hero reach; the pass still runs through the ancestors.
     assert!(node.other_hands.is_empty() || node.equity.iter().all(|e| (0.0..=1.0).contains(e)));
 }
+
+#[test]
+fn hero_range_is_carried_through_an_off_best_response_action() {
+    preflop_data();
+    let spot = tree::hu_100();
+    let cfg = config(Seat::Sb, 4, 2, false);
+    let p = path(&["c", "x", "board:Jh7h4d", "x"]);
+    let r = solve_impl(&spot, &p, &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None }).unwrap();
+    let node = r.results.iter().find(|n| n.path == p).expect("queried node");
+    assert_eq!(node.acting, Seat::Sb);
+    // SB's preflop reach is 1 for every hand; the limp is not its best response for most hands, yet
+    // every hand that misses the board reaches the flop with the full reach.
+    assert_eq!(node.hands.len(), 211_876);
+    assert!(node.reach.iter().all(|&x| x == 1.0));
+}

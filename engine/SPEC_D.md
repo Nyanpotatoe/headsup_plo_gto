@@ -360,6 +360,8 @@ Little-endian binary, returned as a raw response (the pattern of `engine_top_ran
 | | f32[N] | equity |
 | | u32[M] | other-seat hand index |
 | | f32[M] | other-seat reach |
+| | u32[M] | other-seat hand index |
+| | f32[M] | other-seat reach |
 
 ## 6. Acceptance tests for M7
 

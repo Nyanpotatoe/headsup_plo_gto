@@ -602,7 +602,6 @@ impl<'a> Cx<'a> {
         let leaf_street = if node.board.is_empty() { Street::Flop } else { Street::Turn };
         let live = live_weights(other, &node.board);
         let value = |h: usize, eq: f64| {
-            // shortcut: archetype fixed to Tag until the request carries it (R = 1 anyway until the calibration run)
             let r = if all_in { 1.0 } else { f64::from(self.real.factor(leaf_street, h, q, spr, self.cfg.archetype)) };
             live[h] * (pot * (r * eq).min(1.0) - inv)
         };
@@ -925,6 +924,7 @@ fn mask_to_freq(mask: &[u8], a_n: usize) -> Vec<f32> {
 // Passes and outputs
 
 /// Everything an internal pass returns (the public functions expose `results` only).
+#[cfg_attr(not(test), allow(dead_code))] // the root vectors are read by the tests
 pub(crate) struct Solved {
     pub results: Vec<NodeResult>,
     /// Hero's value at the entry node of the street, per hand (lane 0).
@@ -996,7 +996,8 @@ fn entry_reaches(
     let a_n = res.actions.len();
     let mut acting = vec![0f32; HANDS];
     for (j, &h) in res.hands.iter().enumerate() {
-        acting[h as usize] = res.reach[j] * res.freqs[j * a_n + ai];
+        // Hero's reach is carried forward unfiltered (SPEC_D 0); the opponent's is updated by its action.
+        acting[h as usize] = if res.acting == hero { res.reach[j] } else { res.reach[j] * res.freqs[j * a_n + ai] };
     }
     let mut other = vec![0f32; HANDS];
     for (j, &h) in res.other_hands.iter().enumerate() {
@@ -1097,7 +1098,8 @@ fn build_results(cx: &Cx, recs: Vec<RecNode>, rho0: &[f32], se: f64) -> Vec<Node
     for rec in &recs {
         let rho: Vec<f32> = match rec.parent {
             None => rho0.to_vec(),
-            Some((p, a)) if recs[p].acting == Some(hero) => rhos[p].iter().enumerate().map(|(h, &r)| r * recs[p].freq[a * HANDS + h]).collect(),
+            Some((p, a)) if recs[p].acting == Some(hero) && cx.fixed.is_some() => rhos[p].iter().enumerate().map(|(h, &r)| r * recs[p].freq[a * HANDS + h]).collect(),
+            // Hero's range is carried through its own actions (SPEC_D 0): the line may be off the best response.
             Some((p, _)) => rhos[p].clone(),
         };
         let acting = rec.acting.expect("acting");
@@ -1319,6 +1321,87 @@ pub fn solve_opponent_evs_impl(
     let mut out = results.to_vec();
     let root = pass2(&cx, &entry, &opp0, &rho0, &mut out)?;
     Ok((out, root))
+}
+
+/// The opponent's frequencies at the node of `path` without a best response: its reach is walked down
+/// the path with the model's own policy, so the answer takes milliseconds where a turn pass takes a
+/// minute. Hero's reach is its full range (SPEC_D 0). EVs are NaN until pass 2. The node must be one
+/// where the opponent acts.
+pub fn opponent_node(
+    spot: &SpotConfig,
+    path: &[String],
+    model: &dyn OpponentModel,
+    config: &BrConfig,
+) -> Result<NodeResult, String> {
+    let opp = config.exploiting.other();
+    let pre = PREFLOP.get();
+    let never = AtomicBool::new(false);
+    let real = Realization::identity();
+    let cx = Cx {
+        spot,
+        leaf: Mutex::new(LeafBuf::Off),
+        look: reduced(spot),
+        model,
+        fixed: None,
+        real: &real,
+        cfg: config,
+        hero: config.exploiting,
+        opp,
+        query: Street::River,
+        use_buckets: true,
+        ranking: pre.map_or(empty_ranking(), |p| &p.ranking),
+        pre,
+        cancel: &never,
+        progress: &|_| {},
+        done: AtomicUsize::new(0),
+        total: 0,
+        lanes: 1,
+        prune_floor: 0.0,
+    };
+    let mut w = Worker::new(false);
+    let mut reach = ones().to_vec();
+    let mut node = tree::root_node(spot);
+    let mut policy = vec![];
+    for (i, step) in path.iter().enumerate().chain([(path.len(), &String::new())]) {
+        if node.to_act == Some(opp) {
+            policy = cx.actor_policy(&node, &reach, &mut w, false);
+            if i < path.len() {
+                let a = node.actions.iter().position(|x| x.id == *step).ok_or("action not legal at this node")?;
+                reach.iter_mut().enumerate().for_each(|(h, r)| *r *= policy[a * HANDS + h]);
+            }
+        } else if i == path.len() {
+            return Err("the opponent does not act at this node".into());
+        }
+        if i == path.len() {
+            break;
+        }
+        node = tree::apply_step(spot, &node, step)?;
+        if tree::is_board_step(step) {
+            mask_board(&mut reach, &node.board);
+        }
+    }
+    let a_n = node.actions.len();
+    let mut hero_reach = ones().to_vec();
+    mask_board(&mut hero_reach, &node.board);
+    let hands: Vec<u32> = (0..HANDS).filter(|&h| reach[h] > 0.0).map(|h| h as u32).collect();
+    let other_hands: Vec<u32> = (0..HANDS).filter(|&h| hero_reach[h] > 0.0).map(|h| h as u32).collect();
+    let r = NodeResult {
+        path: path.to_vec(),
+        actions: node.actions.iter().map(|a| a.id.clone()).collect(),
+        acting: opp,
+        reach: hands.iter().map(|&h| reach[h as usize]).collect(),
+        freqs: hands.iter().flat_map(|&h| (0..a_n).map(move |a| (a, h))).map(|(a, h)| policy[a * HANDS + h as usize]).collect(),
+        evs: vec![f32::NAN; hands.len() * a_n],
+        equity: vec![f32::NAN; hands.len()],
+        total_combos: hands.iter().map(|&h| f64::from(reach[h as usize])).sum(),
+        hands,
+        other_reach: vec![1.0; other_hands.len()],
+        other_hands,
+        summary_ev: f64::NAN,
+        se_root: 0.0,
+        quality: quality(node.street, &config.sampling),
+    };
+    Ok(r)
 }
 
 /// Value of a fixed hero strategy at the node of `path`, started from full ranges on both sides
