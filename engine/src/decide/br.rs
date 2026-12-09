@@ -363,6 +363,7 @@ struct Cx<'a> {
     total: usize,
     lanes: usize,
     prune_floor: f64,
+    pin: Option<usize>,
 }
 
 fn rank(s: Street) -> u8 {
@@ -937,6 +938,8 @@ pub(crate) struct Opts {
     pub use_buckets: bool,
     /// Entry reaches (opponent, hero) instead of reading them from the parents' results.
     pub entry: Option<(Vec<f32>, Vec<f32>)>,
+    /// Practice: this hand keeps its reach through every hero action (SPEC_D 0).
+    pub pin: Option<usize>,
 }
 
 /// A turn pass over all 48 rivers counts as exact: the reduced river tree's error (0.22 bb per hand,
@@ -948,6 +951,20 @@ fn quality(street: Street, sampling: &Sampling) -> u8 {
         Street::Turn => 1,
         _ => 2,
     }
+}
+
+/// Hero's reach after taking an action: narrowed to the hands whose best response takes it. If no hand
+/// does (a true deviation, like the SB limp) the range before the action carries forward. `pin` keeps its
+/// reach either way (SPEC_D 0).
+fn narrow(before: &[f32], freq: &[f32], pin: Option<usize>) -> Vec<f32> {
+    let mut after: Vec<f32> = before.iter().zip(freq).map(|(&r, &f)| r * f).collect();
+    if after.iter().all(|&r| r <= 0.0) {
+        after = before.to_vec();
+    }
+    if let Some(p) = pin {
+        after[p] = before[p];
+    }
+    after
 }
 
 fn finish_node(r: &mut NodeResult) {
@@ -987,7 +1004,7 @@ fn entry_reaches(
     let res: Arc<NodeResult> = match parents(prev) {
         Some(r) => r,
         None => {
-            let sub = Opts { use_buckets: opts.use_buckets, entry: None };
+            let sub = Opts { use_buckets: opts.use_buckets, entry: None, pin: None };
             let all = solve_impl(spot, prev, model, real, cfg, parents, cancel, &|_| {}, &sub)?.results;
             Arc::new(all.into_iter().find(|r| r.path == prev).ok_or("ancestor node missing from its pass")?)
         }
@@ -996,14 +1013,27 @@ fn entry_reaches(
     let a_n = res.actions.len();
     let mut acting = vec![0f32; HANDS];
     for (j, &h) in res.hands.iter().enumerate() {
-        // Hero's reach is carried forward unfiltered (SPEC_D 0); the opponent's is updated by its action.
-        acting[h as usize] = if res.acting == hero { res.reach[j] } else { res.reach[j] * res.freqs[j * a_n + ai] };
+        acting[h as usize] = res.reach[j];
+    }
+    if res.acting == hero {
+        let mut freq = vec![0f32; HANDS];
+        for (j, &h) in res.hands.iter().enumerate() {
+            freq[h as usize] = res.freqs[j * a_n + ai];
+        }
+        acting = narrow(&acting, &freq, opts.pin);
+    } else {
+        for (j, &h) in res.hands.iter().enumerate() {
+            acting[h as usize] = res.reach[j] * res.freqs[j * a_n + ai];
+        }
     }
     let mut other = vec![0f32; HANDS];
     for (j, &h) in res.other_hands.iter().enumerate() {
         other[h as usize] = res.other_reach[j];
     }
     let (mut opp, mut rho) = if res.acting == hero { (other, acting) } else { (acting, other) };
+    if let Some(p) = opts.pin {
+        rho[p] = 1.0; // the pinned hand keeps its reach through every hero action of the earlier streets
+    }
     mask_board(&mut opp, &node.board);
     mask_board(&mut rho, &node.board);
     Ok((opp, rho))
@@ -1057,6 +1087,7 @@ pub(crate) fn solve_impl(
         total: 0,
         lanes,
         prune_floor: cfg.sampling.prune_mass * mass(&opp0),
+        pin: opts.pin,
     };
     cx.total = cx.count_tasks(&entry) * if cfg.want_opponent_evs { 2 } else { 1 };
     let mut w = Worker::new(false);
@@ -1099,7 +1130,7 @@ fn build_results(cx: &Cx, recs: Vec<RecNode>, rho0: &[f32], se: f64) -> Vec<Node
         let rho: Vec<f32> = match rec.parent {
             None => rho0.to_vec(),
             Some((p, a)) if recs[p].acting == Some(hero) && cx.fixed.is_some() => rhos[p].iter().enumerate().map(|(h, &r)| r * recs[p].freq[a * HANDS + h]).collect(),
-            // Hero's range is carried through its own actions (SPEC_D 0): the line may be off the best response.
+            Some((p, a)) if recs[p].acting == Some(hero) => narrow(&rhos[p], &recs[p].freq[a * HANDS..(a + 1) * HANDS], cx.pin),
             Some((p, _)) => rhos[p].clone(),
         };
         let acting = rec.acting.expect("acting");
@@ -1232,7 +1263,25 @@ pub fn solve_street(
     cancel: &std::sync::atomic::AtomicBool,
     progress: &(dyn Fn(f32) + Sync),                                   // share of the pass done, 0..1
 ) -> Result<Vec<NodeResult>, String> {
-    solve_impl(spot, path, model, realization, config, parents, cancel, progress, &Opts { use_buckets: true, entry: None }).map(|s| s.results)
+    solve_impl(spot, path, model, realization, config, parents, cancel, progress, &Opts { use_buckets: true, entry: None, pin: None }).map(|s| s.results)
+}
+
+/// `solve_street` for Practice: `pin` (a hand index) keeps its reach through every hero action on the
+/// path, so the hero's real hand can still be graded after a mistake (SPEC_D 0). The earlier streets are
+/// the ones in `parents` or solved without the pin, which does not change any best-response value.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_street_pinned(
+    spot: &SpotConfig,
+    path: &[String],
+    model: &dyn OpponentModel,
+    realization: &Realization,
+    config: &BrConfig,
+    pin: Option<usize>,
+    parents: &dyn Fn(&[String]) -> Option<std::sync::Arc<NodeResult>>,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<Vec<NodeResult>, String> {
+    solve_impl(spot, path, model, realization, config, parents, cancel, progress, &Opts { use_buckets: true, entry: None, pin }).map(|s| s.results)
 }
 
 /// Like `solve_street` but from given entry reaches (opponent, hero) instead of the ancestors'
@@ -1249,7 +1298,7 @@ pub fn solve_street_from(
     cancel: &AtomicBool,
     progress: &(dyn Fn(f32) + Sync),
 ) -> Result<Vec<NodeResult>, String> {
-    solve_impl(spot, path, model, realization, config, &|_| None, cancel, progress, &Opts { use_buckets, entry: Some(entry) }).map(|s| s.results)
+    solve_impl(spot, path, model, realization, config, &|_| None, cancel, progress, &Opts { use_buckets, entry: Some(entry), pin: None }).map(|s| s.results)
 }
 
 /// Pass 2 on its own: the opponent nodes of `results` (the output of `solve_street` for the same
@@ -1316,6 +1365,7 @@ pub fn solve_opponent_evs_impl(
         total: 0,
         lanes: 1,
         prune_floor: config.sampling.prune_mass * mass(&opp0),
+        pin: None,
     };
     cx.total = cx.count_tasks(&entry);
     let mut out = results.to_vec();
@@ -1357,6 +1407,7 @@ pub fn opponent_node(
         total: 0,
         lanes: 1,
         prune_floor: 0.0,
+        pin: None,
     };
     let mut w = Worker::new(false);
     let mut reach = ones().to_vec();
@@ -1454,6 +1505,7 @@ pub(crate) fn evaluate_fixed_impl(
         total: 0,
         lanes: 1,
         prune_floor: 0.0,
+        pin: None,
     };
     let mut w = Worker::new(false);
     let mut out = Out { tape: None, rec: Some(vec![]) };

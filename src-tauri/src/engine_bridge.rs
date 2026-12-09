@@ -227,6 +227,7 @@ pub async fn engine_decide(
     want_equity: bool,
     want_opponent_evs: bool,
     solve_street: bool,
+    pin_hand: Option<usize>,
     request_id: u64,
 ) -> Result<Response, String> {
     let engine = loaded(&state)?.engine.clone();
@@ -239,6 +240,7 @@ pub async fn engine_decide(
         want_equity,
         want_opponent_evs,
         solve_street,
+        pin_hand,
     };
     let job = Arc::new(Job::default());
     state.1 .0.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id, job.clone());

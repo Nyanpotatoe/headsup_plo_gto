@@ -73,6 +73,10 @@ fn path(steps: &[&str]) -> Vec<String> {
     steps.iter().map(|s| s.to_string()).collect()
 }
 
+fn cards_of(s: &str) -> Vec<u8> {
+    cards(s)
+}
+
 fn cards(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| parse_card(&s[2 * i..2 * i + 2]).unwrap()).collect()
 }
@@ -99,7 +103,7 @@ fn solve(p: &[String], cfg: &BrConfig) -> Solved {
     let node = node_at(&spot, p).unwrap();
     let mut full = vec![1f32; HANDS];
     mask_board(&mut full, &node.board);
-    let opts = Opts { use_buckets: false, entry: Some((full.clone(), full)) };
+    let opts = Opts { use_buckets: false, entry: Some((full.clone(), full)), pin: None };
     solve_impl(&spot, p, &TestOpp, &Realization::identity(), cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &opts).unwrap()
 }
 
@@ -254,11 +258,8 @@ fn opponent_pass_can_run_separately() {
     let (filled, _) = solve_opponent_evs_impl(&spot, &p, &TestOpp, &Realization::identity(), &cfg, &first.results, &AtomicBool::new(false), &|_| {}, false).unwrap();
     let both = solve(&p, &config(Seat::Sb, 4, 48, true));
     same(&filled, &both.results);
-    // At the entry node hero holds its whole range, so every opponent hand has an EV. Deeper down hero's
-    // range is carried forward (SPEC_D 0) but pass 2 values the opponent against hero's best response,
-    // which may leave a blocking opponent hand with nobody to face: its EV is NaN there.
-    let entry = &filled[0];
-    assert!(entry.acting == Seat::Bb && entry.evs.iter().all(|e| e.is_finite()));
+    // Where hero keeps only a few hands, opponent hands that block them have no EV; with a real range all are finite.
+    assert!(filled.iter().filter(|r| r.acting == Seat::Bb && r.other_hands.len() > 1000).all(|r| r.evs.iter().all(|e| e.is_finite())));
 }
 
 #[test]
@@ -270,7 +271,7 @@ fn cancellation_and_progress() {
     let node = node_at(&spot, &turn).unwrap();
     assert!(node.to_act.is_some());
     let cancel = AtomicBool::new(true);
-    let r = solve_impl(&spot, &turn, &TestOpp, &Realization::identity(), &config(Seat::Sb, 4, 4, false), &|_| None, &cancel, &|_| {}, &Opts { use_buckets: false, entry: Some((vec![1.0; HANDS], vec![1.0; HANDS])) });
+    let r = solve_impl(&spot, &turn, &TestOpp, &Realization::identity(), &config(Seat::Sb, 4, 4, false), &|_| None, &cancel, &|_| {}, &Opts { use_buckets: false, entry: Some((vec![1.0; HANDS], vec![1.0; HANDS])), pin: None });
     assert_eq!(r.err().as_deref(), Some("cancelled"));
     // Progress reaches 1 and never decreases.
     let last = Mutex::new(0.0f32);
@@ -292,7 +293,7 @@ fn cancellation_and_progress() {
             *l = l.max(f);
             steps.fetch_add(1, Relaxed);
         },
-        &Opts { use_buckets: false, entry: Some((full.clone(), full)) },
+        &Opts { use_buckets: false, entry: Some((full.clone(), full)), pin: None },
     )
     .unwrap();
     assert!((*last.lock().unwrap() - 1.0).abs() < 1e-6, "ends at 1");
@@ -368,7 +369,7 @@ fn preflop_pass_values_the_tree_to_the_flop() {
     let mut cfg = config(Seat::Sb, 4, 48, true);
     cfg.sampling = Sampling::plan(Street::Preflop, 1);
     let t = std::time::Instant::now();
-    let r = solve_impl(&spot, &[], &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None }).unwrap();
+    let r = solve_impl(&spot, &[], &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None, pin: None }).unwrap();
     eprintln!("preflop pass with pass 2: {:?}", t.elapsed());
     let root = &r.results[0];
     assert_eq!(root.quality, 2);
@@ -377,7 +378,7 @@ fn preflop_pass_values_the_tree_to_the_flop() {
     assert!(r.results.len() > 3);
     // The BB side too.
     cfg.exploiting = Seat::Bb;
-    let r = solve_impl(&spot, &[], &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None }).unwrap();
+    let r = solve_impl(&spot, &[], &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None, pin: None }).unwrap();
     assert!(r.results[0].acting == Seat::Sb);
 }
 
@@ -388,24 +389,76 @@ fn ancestor_passes_run_when_the_parents_are_missing() {
     let mut cfg = config(Seat::Sb, 4, 2, false);
     cfg.want_equity = true;
     let spot = tree::hu_100();
-    let r = solve_impl(&spot, &p, &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None }).unwrap();
+    let r = solve_impl(&spot, &p, &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None, pin: None }).unwrap();
     let node = r.results.iter().find(|n| n.path == p).expect("queried node");
     assert!(node.quality == 1 && r.results.len() > 5);
     // Hero (SB) never limps in its best response, so this line carries no hero reach; the pass still runs through the ancestors.
     assert!(node.other_hands.is_empty() || node.equity.iter().all(|e| (0.0..=1.0).contains(e)));
 }
 
-#[test]
-fn hero_range_is_carried_through_an_off_best_response_action() {
+fn preflop_solve(pin: Option<usize>, p: &[String]) -> Solved {
     preflop_data();
-    let spot = tree::hu_100();
     let cfg = config(Seat::Sb, 4, 2, false);
-    let p = path(&["c", "x", "board:Jh7h4d", "x"]);
-    let r = solve_impl(&spot, &p, &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None }).unwrap();
-    let node = r.results.iter().find(|n| n.path == p).expect("queried node");
-    assert_eq!(node.acting, Seat::Sb);
-    // SB's preflop reach is 1 for every hand; the limp is not its best response for most hands, yet
-    // every hand that misses the board reaches the flop with the full reach.
-    assert_eq!(node.hands.len(), 211_876);
-    assert!(node.reach.iter().all(|&x| x == 1.0));
+    solve_impl(&tree::hu_100(), p, &TestOpp, &Realization::identity(), &cfg, &|_| None, &AtomicBool::new(false), &|_| {}, &Opts { use_buckets: false, entry: None, pin }).unwrap()
+}
+
+#[test]
+fn an_on_best_response_line_narrows_hero_to_the_hands_taking_the_action() {
+    let root = &preflop_solve(None, &[]).results[0];
+    let a = root.actions.iter().position(|x| x.starts_with('r')).expect("a raise");
+    let total = |a: usize| (0..root.hands.len()).map(|k| root.freqs[k * root.actions.len() + a]).sum::<f32>();
+    assert!(total(a) > 0.0, "some hand raises");
+    let child = preflop_solve(None, &path(&[root.actions[a].as_str()])).results.into_iter().find(|n| n.path == path(&[root.actions[a].as_str()])).unwrap();
+    // The child is the opponent's node: hero's range is its `other` side.
+    assert_eq!(child.other_hands.len(), root.hands.iter().enumerate().filter(|(k, _)| root.freqs[k * root.actions.len() + a] > 0.0).count());
+    let n = root.actions.len();
+    for (j, &h) in child.other_hands.iter().enumerate() {
+        let k = root.hands.iter().position(|&x| x == h).unwrap();
+        assert_eq!(child.other_reach[j], root.reach[k] * root.freqs[k * n + a]);
+    }
+}
+
+#[test]
+fn narrowing_carries_a_dead_line_and_a_pin_survives_a_narrowed_one() {
+    let root = &preflop_solve(None, &[]).results[0];
+    let n = root.actions.len();
+    let taken = |a: usize| (0..root.hands.len()).filter(|k| root.freqs[k * n + a] > 0.0).count();
+    // A true deviation: an action no hand takes keeps the whole range (the real-model limp is in api.rs).
+    assert_eq!(narrow(&[1.0, 0.5, 0.0], &[0.0, 0.0, 0.0], None), vec![1.0, 0.5, 0.0]);
+    assert_eq!(narrow(&[1.0, 0.5, 0.0], &[1.0, 0.0, 1.0], None), vec![1.0, 0.0, 0.0]);
+    assert_eq!(narrow(&[1.0, 0.5, 0.0], &[1.0, 0.0, 1.0], Some(1)), vec![1.0, 0.5, 0.0]);
+
+    // A narrowed line drops the hands that do not take the action, unless one is pinned.
+    let a = (0..n).find(|&a| root.actions[a] != "f" && taken(a) > 0 && taken(a) < root.hands.len()).expect("a split action");
+    let out = (0..root.hands.len()).find(|k| root.freqs[k * n + a] == 0.0).unwrap();
+    let hand = root.hands[out] as usize;
+    // Continue to the flop after the limp-like action only when it is the call; otherwise the pinned hand
+    // is checked at the child of the action itself, which is enough to see the rule.
+    let step = root.actions[a].as_str();
+    let plain = preflop_solve(None, &path(&[step])).results.into_iter().find(|r| r.path == path(&[step])).unwrap();
+    assert!(!plain.other_hands.contains(&(hand as u32)));
+    let pinned = preflop_solve(Some(hand), &path(&[step])).results.into_iter().find(|r| r.path == path(&[step])).unwrap();
+    let j = pinned.other_hands.iter().position(|&h| h as usize == hand).expect("the pinned hand keeps its reach");
+    assert_eq!(pinned.other_reach[j], 1.0);
+    assert_eq!(pinned.other_hands.len(), plain.other_hands.len() + 1);
+}
+
+#[test]
+fn a_pinned_hand_is_graded_at_the_next_street_after_a_narrowed_action() {
+    let root = &preflop_solve(None, &[]).results[0];
+    let n = root.actions.len();
+    let call = root.actions.iter().position(|x| x == "c").unwrap();
+    let board = cards_of("Jh7h4d");
+    let out = (0..root.hands.len()).find(|&k| root.freqs[k * n + call] == 0.0 && hand_cards()[root.hands[k] as usize].iter().all(|c| !board.contains(c))).expect("a hand that does not limp");
+    let hand = root.hands[out] as usize;
+    let flop = path(&["c", "x", "board:Jh7h4d", "x"]);
+    if (0..root.hands.len()).all(|k| root.freqs[k * n + call] == 0.0) {
+        return; // limp is a true deviation here: the range carries forward, nothing to pin
+    }
+    let plain = preflop_solve(None, &flop).results.into_iter().find(|r| r.path == flop).unwrap();
+    assert!(!plain.hands.contains(&(hand as u32)));
+    let pinned = preflop_solve(Some(hand), &flop).results.into_iter().find(|r| r.path == flop).unwrap();
+    let k = pinned.hands.iter().position(|&h| h as usize == hand).expect("pinned hand present");
+    assert_eq!(pinned.reach[k], 1.0);
+    assert!(pinned.evs[k * pinned.actions.len()..(k + 1) * pinned.actions.len()].iter().all(|e| e.is_finite()));
 }

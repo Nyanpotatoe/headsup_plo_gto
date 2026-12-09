@@ -61,6 +61,9 @@ pub struct DecideRequest {
     /// Run the street's best-response pass even at an opponent node, so a later request for a hero node
     /// of the street finds it cached (the client starts it when the street is dealt).
     pub solve_street: bool,
+    /// Practice: this hand index keeps its reach through every hero action on the path (SPEC_D 0).
+    /// Part of the cache key of the queried street. Study never sets it.
+    pub pin_hand: Option<usize>,
 }
 
 /// `(profile hash, archetype, seat, spot, street entry path)`: one entry holds every node of a street.
@@ -203,11 +206,17 @@ impl Engine {
         }
         let model = ProfileModel { profile: Profile::from_slice(&request.params)? };
         let hash = model.profile.hash();
-        let key = |path: &[String]| -> StreetKey {
-            (hash, request.archetype as u8, request.exploiting.index() as u8, format!("{}|{}", spot.id, entry_path(path).join(".")))
+        if request.pin_hand.is_some_and(|h| h >= HANDS) {
+            return Err("pin_hand is not a hand index".into());
+        }
+        // The pin changes only the reach columns of the street it is solved in, never a value: the earlier
+        // streets are shared with unpinned requests. A pinned street is cached under its own key.
+        let key = |path: &[String], pin: Option<usize>| -> StreetKey {
+            let pin = pin.map_or(String::new(), |h| format!("|pin{h}"));
+            (hash, request.archetype as u8, request.exploiting.index() as u8, format!("{}|{}{pin}", spot.id, entry_path(path).join(".")))
         };
         let lock = || self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let find = |path: &[String]| lock().get(&key(path)).and_then(|v| v.into_iter().find(|r| r.path == path));
+        let find = |path: &[String]| lock().get(&key(path, None)).and_then(|v| v.into_iter().find(|r| r.path == path));
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1));
         let mut config = BrConfig {
             exploiting: request.exploiting,
@@ -224,28 +233,29 @@ impl Engine {
         let staged = |stage: usize| move |p: f32| progress((stage as f32 + p) / stages as f32);
         // Frequencies at an opponent node do not need the best response: answer them at once; the
         // street's pass (and with it pass 2) runs when the client asks for the EVs.
-        if !request.want_opponent_evs && !request.solve_street && node.to_act == Some(request.exploiting.other()) && lock().get(&key(&request.path)).is_none() {
+        if !request.want_opponent_evs && !request.solve_street && node.to_act == Some(request.exploiting.other()) && lock().get(&key(&request.path, request.pin_hand)).is_none() {
             return Ok(encode(&br::opponent_node(&spot, &request.path, &model, &config)?));
         }
         let mut street = None;
         for (stage, end) in boards.iter().map(|&i| i.saturating_sub(1)).chain([request.path.len()]).enumerate() {
             let path = &request.path[..end];
-            street = lock().get(&key(path));
+            let pin = if stage + 1 == stages { request.pin_hand } else { None };
+            street = lock().get(&key(path, pin));
             if street.is_some() {
                 continue;
             }
-            let gate = lock_gate(&self.solving, key(path));
+            let gate = lock_gate(&self.solving, key(path, pin));
             let _turn = gate.lock().unwrap_or_else(|e| e.into_inner());
-            street = lock().get(&key(path));
+            street = lock().get(&key(path, pin));
             if street.is_some() {
                 continue;
             }
             let street_node = tree::node_at(&spot, path)?;
             config.sampling = Sampling::plan(street_node.street, DECIDE_SEED);
             config.want_equity = request.want_equity && stage + 1 == stages;
-            let solved = br::solve_street(&spot, path, &model, &self.realization, &config, &|p| find(p), cancel, &staged(stage))?;
+            let solved = br::solve_street_pinned(&spot, path, &model, &self.realization, &config, pin, &|p| find(p), cancel, &staged(stage))?;
             let nodes: Vec<Arc<NodeResult>> = solved.into_iter().map(Arc::new).collect();
-            lock().put(key(path), nodes.clone());
+            lock().put(key(path, pin), nodes.clone());
             street = Some(nodes);
         }
         let mut street = street.unwrap_or_default();
@@ -257,7 +267,7 @@ impl Engine {
             let owned: Vec<NodeResult> = street.iter().map(|r| (**r).clone()).collect();
             let done = br::solve_opponent_evs(&spot, &request.path, &model, &self.realization, &config, &owned, cancel, progress)?;
             street = done.into_iter().map(Arc::new).collect();
-            lock().put(key(&request.path), street.clone());
+            lock().put(key(&request.path, request.pin_hand), street.clone());
             result = queried(&street)?;
         }
         Ok(encode(&result))
@@ -481,6 +491,7 @@ mod tests {
             want_equity: false,
             want_opponent_evs: false,
             solve_street: false,
+            pin_hand: None,
         }
     }
 
@@ -588,11 +599,56 @@ mod tests {
         let e = engine();
         let (never, quiet) = (AtomicBool::new(false), |_: f32| {});
         let bytes = e.decide(&request(Seat::Sb, &["c", "x", "board:Jh7h4d", "x"]), &never, &quiet).unwrap();
-        // The SB limp is not its best response for most hands, yet its whole range reaches the flop.
-        assert_eq!(u32_at(&bytes, 12) as usize, 211_876);
-        let reach = 48 + 4 * 211_876;
-        assert!((0..211_876).all(|i| f32::from_le_bytes(bytes[reach + 4 * i..reach + 4 * i + 4].try_into().unwrap()) == 1.0));
+        // Hero's range is narrowed to the hands whose best response limps (against TAG, most but not all).
+        let n = u32_at(&bytes, 12) as usize;
+        assert!(n > 100_000 && n < 211_876, "{n}");
+        let reach = 48 + 4 * n;
+        assert!((0..n).all(|i| f32::from_le_bytes(bytes[reach + 4 * i..reach + 4 * i + 4].try_into().unwrap()) > 0.0));
         assert!(e.cache.lock().unwrap().map.keys().any(|k| k.3 == "hu-100|"), "the preflop street is cached");
+    }
+
+    #[test]
+    fn a_pinned_hand_keeps_its_reach_after_a_mistake() {
+        let e = engine();
+        let (never, quiet) = (AtomicBool::new(false), |_: f32| {});
+        let line = ["r100", "c", "board:Jh7h4d"];
+        // Hero (BB) called an open; a hand BB would not call with is pinned.
+        let mut r = request(Seat::Bb, &line);
+        let plain = e.decide(&r, &never, &quiet).unwrap();
+        let (a, n) = (u32_at(&plain, 8) as usize, u32_at(&plain, 12) as usize);
+        let index = |b: &[u8], i: usize| u32_at(b, 48 + 4 * i) as usize;
+        let have: std::collections::HashSet<usize> = (0..n).map(|i| index(&plain, i)).collect();
+        let board = [(9u8 << 2) | 2, (5 << 2) | 2, 2 << 2 | 1]; // Jh 7h 4d
+        let hand = (0..HANDS).find(|h| !have.contains(h) && crate::decide::tree::parse_card("2c").is_ok() && {
+            let cards = canon_cards(*h);
+            cards.iter().all(|c| !board.contains(c))
+        });
+        let Some(hand) = hand else { return };
+        r.pin_hand = Some(hand);
+        let pinned = e.decide(&r, &never, &quiet).unwrap();
+        let m = u32_at(&pinned, 12) as usize;
+        assert_eq!(m, n + 1);
+        let k = (0..m).find(|&i| index(&pinned, i) == hand).expect("the pinned hand is present");
+        let reach = f32::from_le_bytes(pinned[48 + 4 * m + 4 * k..][..4].try_into().unwrap());
+        assert_eq!(reach, 1.0);
+        let evs = 48 + 8 * m + 4 * m * a + 4 * k * a;
+        assert!((0..a).all(|i| f32::from_le_bytes(pinned[evs + 4 * i..][..4].try_into().unwrap()).is_finite()));
+        assert!(!r.path.is_empty());
+    }
+
+    fn canon_cards(h: usize) -> [u8; 4] {
+        for d in 3..52u8 {
+            for c in 2..d {
+                for b in 1..c {
+                    for a in 0..b {
+                        if canon::hand_index([a, b, c, d]) == h {
+                            return [a, b, c, d];
+                        }
+                    }
+                }
+            }
+        }
+        unreachable!()
     }
 
     /// Timings of a hero node on each street through `decide`, ancestors included:
