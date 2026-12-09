@@ -18,7 +18,8 @@
     "format": "prettier --write .",
     "tauri": "tauri",
     "desktop:dev": "tauri dev",
-    "desktop:build": "tauri build"
+    "desktop:build": "tauri build",
+    "tree-vectors": "vitest run --config scripts/vitest.tree-vectors.config.ts"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.0",
