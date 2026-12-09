@@ -52,6 +52,8 @@ pub struct BrConfig {
     pub sampling: Sampling,
     pub want_equity: bool,
     pub want_opponent_evs: bool,
+    /// The opponent's archetype, for the realization factors (SPEC_D 4.2).
+    pub archetype: Archetype,
 }
 
 /// Result for one node: live hands only, all arrays in hand-index order (SPEC_D 5.1).
@@ -601,7 +603,7 @@ impl<'a> Cx<'a> {
         let live = live_weights(other, &node.board);
         let value = |h: usize, eq: f64| {
             // shortcut: archetype fixed to Tag until the request carries it (R = 1 anyway until the calibration run)
-            let r = if all_in { 1.0 } else { f64::from(self.real.factor(leaf_street, h, q, spr, Archetype::Tag)) };
+            let r = if all_in { 1.0 } else { f64::from(self.real.factor(leaf_street, h, q, spr, self.cfg.archetype)) };
             live[h] * (pot * (r * eq).min(1.0) - inv)
         };
         if node.board.is_empty() {
@@ -937,9 +939,12 @@ pub(crate) struct Opts {
     pub entry: Option<(Vec<f32>, Vec<f32>)>,
 }
 
-fn quality(street: Street) -> u8 {
+/// A turn pass over all 48 rivers counts as exact: the reduced river tree's error (0.22 bb per hand,
+/// SPEC_D 3.6) is not marked, as decided with the user.
+fn quality(street: Street, sampling: &Sampling) -> u8 {
     match street {
         Street::River => 0,
+        Street::Turn if sampling.rivers >= 48 => 0,
         Street::Turn => 1,
         _ => 2,
     }
@@ -1122,7 +1127,7 @@ fn build_results(cx: &Cx, recs: Vec<RecNode>, rho0: &[f32], se: f64) -> Vec<Node
             summary_ev: f64::NAN,
             total_combos: 0.0,
             se_root: se,
-            quality: quality(cx.query),
+            quality: quality(cx.query, &cx.cfg.sampling),
         };
         if acting == hero {
             finish_node(&mut r);
@@ -1373,7 +1378,7 @@ pub(crate) fn evaluate_fixed_impl(
     let recs = out.rec.take().expect("rec");
     let mut results = build_results(&cx, recs, &full, 0.0);
     let mut r = results.swap_remove(0);
-    r.quality = quality(node.street);
+    r.quality = quality(node.street, &cx.cfg.sampling);
     Ok(r)
 }
 

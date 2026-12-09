@@ -638,6 +638,7 @@ pub struct BrConfig {
     pub sampling: Sampling,
     pub want_equity: bool,
     pub want_opponent_evs: bool,
+    pub archetype: Archetype,          // for the realization factors (4.2)
 }
 
 /// Result for one node: live hands only, all arrays in hand-index order (SPEC_D 5.1).

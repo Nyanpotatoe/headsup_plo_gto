@@ -90,6 +90,7 @@ fn config(hero: Seat, threads: usize, rivers: usize, p2: bool) -> BrConfig {
         sampling: Sampling { rivers, leaf_rivers_per_turn: 1, reduced_lookahead: true, prune_mass: 0.0, seed: 1 },
         want_equity: false,
         want_opponent_evs: p2,
+        archetype: Archetype::Tag,
     }
 }
 

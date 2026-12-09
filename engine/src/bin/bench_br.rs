@@ -92,6 +92,10 @@ fn main() {
     let mode = args.get(1).map_or("river", String::as_str);
     let threads: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(7);
     let p2 = args.iter().any(|a| a == "p2");
+    // "real": the TAG preset with per-board buckets instead of the hash surrogate.
+    let real = args.iter().any(|a| a == "real");
+    let tag = plo4_engine::decide::opponent::ProfileModel { profile: plo4_engine::decide::Profile::preset(plo4_engine::decide::Archetype::Tag) };
+    let model: &dyn plo4_engine::decide::OpponentModel = if real { &tag } else { &SurrogateOpp };
     let spot = tree::hu_100();
     // Single-raised pot, SB (in position) raised and the BB called.
     let street = match mode {
@@ -128,7 +132,7 @@ fn main() {
             }
         }
     }
-    let cfg = BrConfig { exploiting: Seat::Sb, threads, sampling: Sampling::plan(street, 1), want_equity: false, want_opponent_evs: false };
+    let cfg = BrConfig { exploiting: Seat::Sb, threads, sampling: Sampling::plan(street, 1), want_equity: false, want_opponent_evs: false, archetype: plo4_engine::decide::Archetype::Tag };
     let done = std::sync::atomic::AtomicUsize::new(0);
     let progress = |_f: f32| {
         done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -140,7 +144,7 @@ fn main() {
     let mut s1 = 0.0;
     for run in 0..runs {
         let t = Instant::now();
-        results = solve_street_from(&spot, &path, &SurrogateOpp, &Realization::identity(), &cfg, (full.clone(), vec![1f32; HANDS]), false, &never, &progress).expect("pass 1");
+        results = solve_street_from(&spot, &path, model, &Realization::identity(), &cfg, (full.clone(), vec![1f32; HANDS]), real, &never, &progress).expect("pass 1");
         s1 = t.elapsed().as_secs_f64();
         if runs > 1 {
             println!("  run {run}: {s1:.3} s");
@@ -151,7 +155,7 @@ fn main() {
     println!("peak working set after pass 1: {:.0} MB", peak_mb());
     if p2 {
         let t = Instant::now();
-        let (out, _) = solve_opponent_evs_impl(&spot, &path, &SurrogateOpp, &Realization::identity(), &cfg, &results, &never, &|_| {}, false).expect("pass 2");
+        let (out, _) = solve_opponent_evs_impl(&spot, &path, model, &Realization::identity(), &cfg, &results, &never, &|_| {}, real).expect("pass 2");
         println!("pass 2: {:.2} s, opponent root EV {:.4}", t.elapsed().as_secs_f64(), out.iter().find(|r| r.acting != Seat::Sb).map_or(f64::NAN, |r| r.summary_ev));
         println!("peak working set after pass 2: {:.0} MB", peak_mb());
     }
