@@ -13,6 +13,7 @@ use crate::{
     sweep::{self, Sweeper},
     Tally,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -333,8 +334,16 @@ struct Pass2<'a> {
     tape: Option<Tape<'a>>,
 }
 
+/// Leaves of the queried river street, collected on a dry walk and valued in parallel before the real walk.
+enum LeafBuf {
+    Off,
+    Collect(Vec<(NodeState, Vec<f32>)>),
+    Use(std::collections::VecDeque<Vec<f64>>),
+}
+
 struct Cx<'a> {
     spot: &'a SpotConfig,
+    leaf: Mutex<LeafBuf>,
     look: SpotConfig,
     model: &'a dyn OpponentModel,
     fixed: Option<&'a dyn HeroPolicy>,
@@ -475,6 +484,45 @@ impl<'a> Cx<'a> {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Dry walk / replay of the leaves of a river street so they can be valued in parallel.
+    fn leaf_hook(&self, node: &NodeState, other: &[f32]) -> Option<Vec<f64>> {
+        if node.street != self.query {
+            return None;
+        }
+        match &mut *self.leaf.lock().expect("lock") {
+            LeafBuf::Off => None,
+            LeafBuf::Collect(v) => {
+                v.push((node.clone(), other.to_vec()));
+                Some(vec![0.0; HANDS])
+            }
+            LeafBuf::Use(q) => q.pop_front(),
+        }
+    }
+
+    /// Runs `walk` once to collect the leaves, values them in parallel as seat `q`, and leaves the
+    /// values in place for the next walk. Only for a queried river, where nothing below the street parallelises.
+    fn prefetch(&self, q: Seat, w: &mut Worker, walk: &mut dyn FnMut(&mut Worker) -> Result<(), String>) -> Result<(), String> {
+        if self.query != Street::River || w.nested || self.fixed.is_some() {
+            return Ok(());
+        }
+        *self.leaf.lock().expect("lock") = LeafBuf::Collect(vec![]);
+        let dry = walk(w);
+        let LeafBuf::Collect(leaves) = std::mem::replace(&mut *self.leaf.lock().expect("lock"), LeafBuf::Off) else { unreachable!("collect mode") };
+        dry?;
+        let mut vals: Vec<Vec<f64>> = vec![vec![]; leaves.len()];
+        self.par_ordered(
+            leaves.len(),
+            w,
+            &|t, wk| {
+                let (node, other) = &leaves[t];
+                Ok(self.terminal_value(node, node.terminal.as_ref().expect("leaf"), q, other, wk))
+            },
+            &mut |t, v: Vec<f64>| vals[t] = v,
+        )?;
+        *self.leaf.lock().expect("lock") = LeafBuf::Use(vals.into());
+        Ok(())
     }
 
     // ----- policies ------------------------------------------------------------------------
@@ -661,7 +709,8 @@ impl<'a> Cx<'a> {
     fn br_val(&self, node: &NodeState, opp: &[f32], hr: &[f32], w: &mut Worker, out: &mut Out, parent: Option<(usize, usize)>) -> Result<Vec<f64>, String> {
         self.check()?;
         if let Some(t) = &node.terminal {
-            return Ok(self.expand_to(self.terminal_value(node, t, self.hero, opp, w), self.lanes));
+            let v = self.leaf_hook(node, opp).unwrap_or_else(|| self.terminal_value(node, t, self.hero, opp, w));
+            return Ok(self.expand_to(v, self.lanes));
         }
         if node.awaiting_board {
             return self.chance_br(node, opp, w);
@@ -695,10 +744,10 @@ impl<'a> Cx<'a> {
         for (ai, act) in node.actions.iter().enumerate() {
             let child = tree::apply_step(spot, node, &act.id)?;
             // Child weights: a side's reach shrinks by its own action probabilities.
-            let (c_opp, c_hr): (Vec<f32>, Vec<f32>) = match (&probs, is_hero) {
-                (Some(p), false) => (opp.iter().enumerate().map(|(h, &r)| if r > 0.0 { r * p[ai * HANDS + h] } else { 0.0 }).collect(), hr.to_vec()),
-                (Some(p), true) => (opp.to_vec(), hr.iter().enumerate().map(|(h, &r)| if r > 0.0 { r * p[ai * HANDS + h] } else { 0.0 }).collect()),
-                (None, _) => (opp.to_vec(), vec![]),
+            let (c_opp, c_hr): (Cow<[f32]>, Cow<[f32]>) = match (&probs, is_hero) {
+                (Some(p), false) => (Cow::Owned(scaled(opp, p, ai)), Cow::Borrowed(hr)),
+                (Some(p), true) => (Cow::Borrowed(opp), Cow::Owned(scaled(hr, p, ai))),
+                (None, _) => (Cow::Borrowed(opp), Cow::Borrowed(&[][..])),
             };
             if self.prune_floor > 0.0 && !is_hero && mass(&c_opp) < self.prune_floor {
                 self.tick(self.count_tasks(&child));
@@ -780,7 +829,7 @@ impl<'a> Cx<'a> {
     fn opp_val(&self, node: &NodeState, opp: &[f32], rho: &[f32], w: &mut Worker, p2: &mut Pass2) -> Result<Vec<f64>, String> {
         self.check()?;
         if let Some(t) = &node.terminal {
-            return Ok(self.terminal_value(node, t, self.opp, rho, w));
+            return Ok(self.leaf_hook(node, rho).unwrap_or_else(|| self.terminal_value(node, t, self.opp, rho, w)));
         }
         if node.awaiting_board {
             return self.chance_opp(node, opp, rho, w);
@@ -822,9 +871,9 @@ impl<'a> Cx<'a> {
         let mut evs = if live.is_some() { vec![0f32; a_n * HANDS] } else { vec![] };
         for (ai, act) in node.actions.iter().enumerate() {
             let child = tree::apply_step(spot, node, &act.id)?;
-            let (c_opp, c_rho): (Vec<f32>, Vec<f32>) = match (&probs, &hero_freq) {
-                (Some(p), _) => (opp.iter().enumerate().map(|(h, &r)| if r > 0.0 { r * p[ai * HANDS + h] } else { 0.0 }).collect(), rho.to_vec()),
-                (None, Some(f)) => (opp.to_vec(), rho.iter().enumerate().map(|(h, &r)| r * f[ai * HANDS + h]).collect()),
+            let (c_opp, c_rho): (Cow<[f32]>, Cow<[f32]>) = match (&probs, &hero_freq) {
+                (Some(p), _) => (Cow::Owned(scaled(opp, p, ai)), Cow::Borrowed(rho)),
+                (None, Some(f)) => (Cow::Borrowed(opp), Cow::Owned(scaled(rho, f, ai))),
                 _ => unreachable!("an acting node is hero's or the opponent's"),
             };
             if self.prune_floor > 0.0 && !is_hero && mass(&c_opp) < self.prune_floor {
@@ -849,6 +898,11 @@ impl<'a> Cx<'a> {
         }
         Ok(acc)
     }
+}
+
+/// `r[h] * p[a * HANDS + h]` for the hands with reach.
+fn scaled(r: &[f32], p: &[f32], a: usize) -> Vec<f32> {
+    r.iter().zip(&p[a * HANDS..]).map(|(&r, &p)| if r > 0.0 { r * p } else { 0.0 }).collect()
 }
 
 /// Choice mask (bit a = action a is a best response) to frequencies: ties split evenly.
@@ -979,6 +1033,7 @@ pub(crate) fn solve_impl(
     let lanes = if query == Street::Flop && cfg.sampling.leaf_rivers_per_turn >= 2 { 3 } else { 1 };
     let mut cx = Cx {
         spot,
+        leaf: Mutex::new(LeafBuf::Off),
         look: reduced(spot),
         model,
         fixed: None,
@@ -1000,7 +1055,10 @@ pub(crate) fn solve_impl(
     cx.total = cx.count_tasks(&entry) * if cfg.want_opponent_evs { 2 } else { 1 };
     let mut w = Worker::new(false);
     let mut out = Out { tape: None, rec: Some(vec![]) };
-    let cfv = cx.br_val(&entry, &opp0, &rho0, &mut w, &mut out, None)?;
+    cx.prefetch(cx.hero, &mut w, &mut |w| cx.br_val(&entry, &opp0, &rho0, w, &mut Out::default(), None).map(drop))?;
+    let cfv = cx.br_val(&entry, &opp0, &rho0, &mut w, &mut out, None);
+    *cx.leaf.lock().expect("lock") = LeafBuf::Off;
+    let cfv = cfv?;
     let recs = out.rec.take().expect("rec");
 
     // Root EV and its standard error from the two half-samples.
@@ -1082,8 +1140,12 @@ fn pass2(cx: &Cx, entry: &NodeState, opp0: &[f32], rho0: &[f32], results: &mut [
     let mut w = Worker::new(false);
     let (root, evs) = {
         let by_path: HashMap<&[String], usize> = results.iter().enumerate().map(|(i, r)| (r.path.as_slice(), i)).collect();
+        let mut dry = Pass2 { results, by_path: by_path.clone(), evs: vec![], tape: None };
+        cx.prefetch(cx.opp, &mut w, &mut |w| cx.opp_val(entry, opp0, rho0, w, &mut dry).map(drop))?;
         let mut p2 = Pass2 { results, by_path, evs: vec![], tape: None };
-        let root = cx.opp_val(entry, opp0, rho0, &mut w, &mut p2)?;
+        let root = cx.opp_val(entry, opp0, rho0, &mut w, &mut p2);
+        *cx.leaf.lock().expect("lock") = LeafBuf::Off;
+        let root = root?;
         (root, std::mem::take(&mut p2.evs))
     };
     for (i, dense) in evs {
@@ -1166,6 +1228,23 @@ pub fn solve_street(
     solve_impl(spot, path, model, realization, config, parents, cancel, progress, &Opts { use_buckets: true, entry: None }).map(|s| s.results)
 }
 
+/// Like `solve_street` but from given entry reaches (opponent, hero) instead of the ancestors'
+/// results, and with the opponent model's bucket inputs optional. For tools and benchmarks.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_street_from(
+    spot: &SpotConfig,
+    path: &[String],
+    model: &dyn OpponentModel,
+    realization: &Realization,
+    config: &BrConfig,
+    entry: (Vec<f32>, Vec<f32>),
+    use_buckets: bool,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<Vec<NodeResult>, String> {
+    solve_impl(spot, path, model, realization, config, &|_| None, cancel, progress, &Opts { use_buckets, entry: Some(entry) }).map(|s| s.results)
+}
+
 /// Pass 2 on its own: the opponent nodes of `results` (the output of `solve_street` for the same
 /// street) with their EVs filled in. Other nodes are returned unchanged.
 #[allow(clippy::too_many_arguments)]
@@ -1183,7 +1262,8 @@ pub fn solve_opponent_evs(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_opponent_evs_impl(
+/// `solve_opponent_evs` with the bucket inputs optional; also returns the opponent value vector at the entry node.
+pub fn solve_opponent_evs_impl(
     spot: &SpotConfig,
     path: &[String],
     model: &dyn OpponentModel,
@@ -1211,6 +1291,7 @@ pub(crate) fn solve_opponent_evs_impl(
     let pre = PREFLOP.get();
     let mut cx = Cx {
         spot,
+        leaf: Mutex::new(LeafBuf::Off),
         look: reduced(spot),
         model,
         fixed: None,
@@ -1267,6 +1348,7 @@ pub(crate) fn evaluate_fixed_impl(
     let real = Realization::identity();
     let cx = Cx {
         spot,
+        leaf: Mutex::new(LeafBuf::Off),
         look: reduced(spot),
         model,
         fixed: Some(hero),
