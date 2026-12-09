@@ -16,6 +16,7 @@ Decided with the user after the pilot (2026-12-09):
 - **Turn is exact.** All 48 rivers, no sampling, accepting about a minute per turn node (section 3.6). The river lookahead below the turn uses the reduced tree (0.22 bb per-hand error, half the time of the app tree).
 - **Opponent-node EVs are lazy.** The opponent's frequencies are returned first; pass 2 (section 3.5) runs afterwards and its EVs fill in when done.
 - **Approximate results are marked.** Nodes with `quality` other than exact show an "approximate" label with `se_root`; at nodes with sampled or depth-limited values the UI shows EVs for groups (matrix cells, categories, table groups) and hides single-hand EVs.
+- **Off-best-response hero lines carry the range forward.** When the path holds a hero action that best response does not take for some hands (a Practice mistake, a non-recommended Study line), hero's reach after that action is hero's reach just before it, for every hand, as if the whole range took the action; best response resumes from there. The opponent's reach is unaffected.
 - **Preset defaults are frozen** as in section 2.2 (labeled assumptions) and `R` is calibrated once against them. Changing a default means re-running the calibration.
 
 Words and conventions used throughout:
