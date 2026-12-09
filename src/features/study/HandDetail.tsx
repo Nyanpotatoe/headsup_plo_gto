@@ -1,7 +1,8 @@
 import clsx from 'clsx';
-import { useMemo } from 'react';
+import { useContext, useMemo } from 'react';
 import { categorizePostflop, categorizePreflop } from '@/core';
 import type { Board, Hand } from '@/core';
+import { ApproxContext } from '@/features/opponent';
 import { fmtBb, fmtPct } from '@/lib';
 import type { HandStrategy, NodeState } from '@/solutions';
 import { FrequencyBar, HandCards, Spinner, actionColor } from '@/ui';
@@ -21,14 +22,15 @@ function describeHand(hand: Hand, board: Board): string {
 
 function ActionTable({ node, strategy }: { node: NodeState; strategy: HandStrategy }) {
   const best = maxOf(strategy.evs);
+  const hideEv = useContext(ApproxContext);
   return (
     <table className="w-full text-xs">
       <thead className="leading-4">
         <tr className="text-text-muted">
           <th className="text-left font-normal">Action</th>
           <th className="w-2/5 text-left font-normal">Frequency</th>
-          <th className="text-right font-normal">EV</th>
-          <th className="text-right font-normal">EV loss</th>
+          {!hideEv && <th className="text-right font-normal">EV</th>}
+          {!hideEv && <th className="text-right font-normal">EV loss</th>}
         </tr>
       </thead>
       <tbody>
@@ -58,12 +60,16 @@ function ActionTable({ node, strategy }: { node: NodeState; strategy: HandStrate
                   <span className="w-11 text-right tabular-nums">{fmtPct(freq)}</span>
                 </span>
               </td>
-              <td className={clsx('text-right tabular-nums', ev === best && 'font-semibold')}>
-                {fmtBb(ev)}
-              </td>
-              <td className={clsx('text-right tabular-nums', loss > 0.005 && 'text-negative')}>
-                {fmtBb(loss > 0.005 ? -loss : 0)}
-              </td>
+              {!hideEv && (
+                <td className={clsx('text-right tabular-nums', ev === best && 'font-semibold')}>
+                  {fmtBb(ev)}
+                </td>
+              )}
+              {!hideEv && (
+                <td className={clsx('text-right tabular-nums', loss > 0.005 && 'text-negative')}>
+                  {fmtBb(loss > 0.005 ? -loss : 0)}
+                </td>
+              )}
             </tr>
           );
         })}

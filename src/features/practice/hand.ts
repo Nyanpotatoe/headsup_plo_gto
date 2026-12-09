@@ -20,6 +20,11 @@ export interface Decision extends Score {
   chosenId: string;
   freqs: readonly number[];
   evs: readonly number[];
+  /** Engine results only (see `NodeStrategy.quality`): 0 or absent means exact. */
+  quality?: 0 | 1 | 2;
+  seRoot?: number;
+  /** EV of the hand's class per action; stands in for `evs` when the result is approximate. */
+  groupEvs?: readonly number[];
 }
 
 /** The bets that went into the pot when an action closed the betting; the table animates them. */
