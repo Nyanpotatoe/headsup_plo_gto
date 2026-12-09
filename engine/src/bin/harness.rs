@@ -1,7 +1,7 @@
 //! Archetype harness (SPEC_D 6): hero plays the best response against each preset, the opponent
 //! samples its policy, hands are played to the river on sampled deals.
 //!
-//! `cargo run --release --bin harness -- [--hands N] [--flops F] [--seed S] [--threads T] [--seat sb|bb] [--check]`
+//! `cargo run --release --bin harness -- [--hands N] [--flops F] [--seed S] [--threads T] [--seat sb|bb] [--archetypes nit,tag,..] [--check]`
 //!
 //! A hand starts at a flop of a single-raised pot with both ranges uniform (the pot is 7 bb, both
 //! players have put in 3.5). Hero's actions come from best-response passes on the flop, the turn card
@@ -252,8 +252,9 @@ fn main() {
         return;
     }
 
+    let only: String = arg(&args, "--archetypes", "nit,tag,lag,station,maniac".to_string());
     println!("hero {hero:?}, {flops} flops, {hands} hands per archetype, flop 2 rivers per turn, turn 4 rivers, river exact");
-    for (name, a) in ARCHETYPES {
+    for (name, a) in ARCHETYPES.into_iter().filter(|(n, _)| only.split(',').any(|o| o == *n)) {
         let mut sim = Sim::new(a, hero, sampling(4), threads);
         sim.verbose = true;
         let mut rng = Rng(seed ^ 0xA5A5);

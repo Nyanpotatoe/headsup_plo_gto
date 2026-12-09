@@ -4,7 +4,9 @@
 //!     [--archetypes nit,tag,...] [--scenarios srp100,...] [--out out/realization.json] [--report file.json]`
 //!
 //! For each archetype, exploiting seat and pot type, flops are drawn in strata (paired x suitedness)
-//! and the best response is solved from the flop; hero's per-hand EV at the leaf, EV + invested =
+//! and the best response is solved from the flop with every hero hand present (its range is not
+//! cut by earlier choices, so all hand classes get data) against the opponent's modelled range;
+//! hero's per-hand EV at the leaf, EV + invested =
 //! pot x realised share, is compared with its all-in equity. R of a cell (leaf street, archetype, seat,
 //! SPR bucket, suit pattern x equity quintile) is the pot-weighted ratio of realised share to equity.
 //!
@@ -18,11 +20,11 @@
 #[path = "harness.rs"]
 mod harness;
 
-use harness::{Sim, ARCHETYPES};
+use harness::{mask, Sim, ARCHETYPES};
 use plo4_engine::canon::{enumerate, HANDS};
 use plo4_engine::decide::{
     bucket::hand_cards,
-    br::{install_preflop, ranking_from_eq, PreflopData, Sampling},
+    br::{install_preflop, ranking_from_eq, solve_street_from, PreflopData, Sampling},
     realization::Realization,
     tree, Archetype, Seat,
 };
@@ -48,6 +50,7 @@ const SPR_EDGES: [f64; 3] = [3.0, 6.0, 12.0];
 const CELLS: usize = 2 * 5 * 2 * 4 * 25;
 /// Cells with fewer samples than this fall back to a pooled ratio.
 const MIN_SAMPLES: f64 = 3000.0;
+const MAX_R: f64 = 5.0;
 
 /// (name, preflop line, stack in bb). SPR at the flop: srp100 13.8, srp60 about 8, 3bp100 about 4, 4bp100 about 1.
 const SCENARIOS: [(&str, &[&str], f64); 4] = [
@@ -59,15 +62,24 @@ const SCENARIOS: [(&str, &[&str], f64); 4] = [
 /// Flop lines whose end opens a turn: checked through, and a 66% bet called.
 const TURN_LINES: [&[&str]; 2] = [&["x", "x"], &["b66", "c"]];
 
-#[derive(Clone, Copy, Default)]
+const BINS: usize = 100;
+
+/// Sufficient statistics of one cell: pot-weighted histograms over equity of the weight and of the
+/// realised share capped at 1 (the leaf formula caps R x equity at 1), plus the uncapped sums.
+#[derive(Clone)]
 struct Acc {
     n: f64,
     w: f64,
     sx: f64,
     sy: f64,
-    sxx: f64,
-    syy: f64,
-    sxy: f64,
+    hw: Vec<f64>,
+    hy: Vec<f64>,
+}
+
+impl Default for Acc {
+    fn default() -> Acc {
+        Acc { n: 0.0, w: 0.0, sx: 0.0, sy: 0.0, hw: vec![0.0; BINS], hy: vec![0.0; BINS] }
+    }
 }
 
 impl Acc {
@@ -76,25 +88,49 @@ impl Acc {
         self.w += w;
         self.sx += w * x;
         self.sy += w * y;
-        self.sxx += w * x * x;
-        self.syy += w * y * y;
-        self.sxy += w * x * y;
+        let b = ((x * BINS as f64) as usize).min(BINS - 1);
+        self.hw[b] += w;
+        self.hy[b] += w * y.min(1.0);
     }
     fn merge(&mut self, o: &Acc) {
         self.n += o.n;
         self.w += o.w;
         self.sx += o.sx;
         self.sy += o.sy;
-        self.sxx += o.sxx;
-        self.syy += o.syy;
-        self.sxy += o.sxy;
+        self.hw.iter_mut().zip(&o.hw).for_each(|(a, b)| *a += b);
+        self.hy.iter_mut().zip(&o.hy).for_each(|(a, b)| *a += b);
     }
-    fn ratio(&self) -> Option<f64> {
-        (self.sx > 0.0).then(|| self.sy / self.sx)
+    fn minus(&self, o: &Acc) -> Acc {
+        let mut r = self.clone();
+        r.n -= o.n;
+        r.w -= o.w;
+        r.sx -= o.sx;
+        r.sy -= o.sy;
+        r.hw.iter_mut().zip(&o.hw).for_each(|(a, b)| *a -= b);
+        r.hy.iter_mut().zip(&o.hy).for_each(|(a, b)| *a -= b);
+        r
     }
-    /// Weighted mean squared residual (in pot shares) of `y - r x`.
-    fn mse(&self, r: f64) -> f64 {
-        (self.syy - 2.0 * r * self.sxy + r * r * self.sxx) / self.w.max(1e-12)
+    /// Weighted mean of min(1, R x equity) and of min(1, share) in this cell.
+    fn capped_means(&self, r: f64) -> (f64, f64) {
+        let pred: f64 = self.hw.iter().enumerate().map(|(b, w)| w * (r * (b as f64 + 0.5) / BINS as f64).min(1.0)).sum();
+        (pred / self.w, self.hy.iter().sum::<f64>() / self.w)
+    }
+    /// R: the plain ratio of realised share to equity, or with `capped` the R for which the mean of
+    /// min(1, R x equity) equals the mean of min(1, share) (the shape of the leaf formula).
+    fn solve(&self, capped: bool) -> Option<f64> {
+        if self.sx <= 0.0 || self.w <= 0.0 {
+            return None;
+        }
+        if !capped {
+            return Some(self.sy / self.sx);
+        }
+        let (mut lo, mut hi) = (0.0, MAX_R);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            let (pred, target) = self.capped_means(mid);
+            if pred < target { lo = mid } else { hi = mid }
+        }
+        Some(0.5 * (lo + hi))
     }
 }
 
@@ -238,6 +274,41 @@ fn equities(board: &[u8], opp: &[f32], ev: &Evaluator, threads: usize) -> Vec<f6
     sweep_runouts(ev, board, &runs, &ones, opp, threads).into_iter().map(|(won, tot)| if tot > 0.0 { won / tot } else { f64::NAN }).collect()
 }
 
+/// The opponent's reach after its last action on `path` (cached results of the earlier nodes).
+fn opp_reach(sim: &Sim, path: &[String]) -> Result<Vec<f32>, String> {
+    let opp = sim.cfg.exploiting.other();
+    let mut out = vec![1f32; HANDS];
+    for i in 0..path.len() {
+        let Some(r) = sim.cache.get(&path[..i]) else { continue };
+        if r.acting != opp {
+            continue;
+        }
+        let a = r.actions.iter().position(|x| *x == path[i]).ok_or("step not in the cached node")?;
+        let n = r.actions.len();
+        out = vec![0f32; HANDS];
+        r.hands.iter().enumerate().for_each(|(j, &h)| out[h as usize] = r.reach[j] * r.freqs[j * n + a]);
+    }
+    Ok(out)
+}
+
+/// Solves the street of `path` with the whole of hero's range (every hand, whatever it did before)
+/// against the opponent's reach from the model; caches the street. False if the opponent has no hands.
+fn seed_full(sim: &mut Sim, path: &[String]) -> Result<bool, String> {
+    let node = tree::node_at(&sim.spot, path)?;
+    let mut opp = opp_reach(sim, path)?;
+    mask(&mut opp, &node.board);
+    if opp.iter().all(|&x| x <= 0.0) {
+        return Ok(false);
+    }
+    let mut hero = vec![1f32; HANDS];
+    mask(&mut hero, &node.board);
+    let res = solve_street_from(&sim.spot, path, &sim.model, &sim.real, &sim.cfg, (opp, hero), true, &std::sync::atomic::AtomicBool::new(false), &|_| {})?;
+    res.into_iter().for_each(|r| {
+        sim.cache.insert(r.path.clone(), std::sync::Arc::new(r));
+    });
+    Ok(true)
+}
+
 fn board_for(stratum: usize, rng: &mut Rng) -> [u8; 3] {
     // Strata: paired x suitedness (rainbow, two-tone, monotone); paired monotone boards do not exist.
     let stratum = [0, 1, 2, 4, 5][stratum % 5];
@@ -255,6 +326,9 @@ struct Run<'a> {
     world: &'a World,
     ev: Evaluator,
     acc: Vec<Acc>,
+    /// The same hands, only those from odd-numbered flops (the held-out half for the fit error).
+    odd: Vec<Acc>,
+    parity: usize,
     units: usize,
 }
 
@@ -279,17 +353,20 @@ impl Run<'_> {
             }
             let share = (ev[h] + inv) / node.pot;
             let class = usize::from(self.world.pattern[h]) * 5 + usize::from(self.world.quintile[h]);
-            self.acc[cell(leaf, arch, hero.index(), b, class)].add(w, eq[h], share);
+            let c = cell(leaf, arch, hero.index(), b, class);
+            self.acc[c].add(w, eq[h], share);
+            if self.parity == 1 {
+                self.odd[c].add(w, eq[h], share);
+            }
         }
         Ok(())
     }
 }
 
 /// Fit of every cell with fallbacks: direct, pooled over the quintile, pooled over the pattern too,
-/// nearest SPR bucket, 1. Returns (R, in-sample mean squared error, counts per fallback level).
-fn fit(acc: &[Acc]) -> (Vec<f64>, f64, [usize; 5]) {
+/// nearest SPR bucket, 1. Returns (R, counts per fallback level).
+fn fit(acc: &[Acc], capped: bool) -> (Vec<f64>, [usize; 5]) {
     let mut r = vec![1.0; CELLS];
-    let (mut se, mut sw) = (0.0, 0.0);
     let mut levels = [0usize; 5];
     let pooled = |lo: usize, hi: usize| {
         let mut a = Acc::default();
@@ -303,17 +380,17 @@ fn fit(acc: &[Acc]) -> (Vec<f64>, f64, [usize; 5]) {
             for class in 0..25 {
                 let a = &acc[base + class];
                 let pat = pooled(base + class / 5 * 5, base + class / 5 * 5 + 5);
-                let (v, lvl) = if a.n >= MIN_SAMPLES && a.ratio().is_some() {
-                    (a.ratio(), 0)
-                } else if pat.n >= MIN_SAMPLES && pat.ratio().is_some() {
-                    (pat.ratio(), 1)
-                } else if all.n >= MIN_SAMPLES && all.ratio().is_some() {
-                    (all.ratio(), 2)
+                let (v, lvl) = if a.n >= MIN_SAMPLES && a.solve(capped).is_some() {
+                    (a.solve(capped), 0)
+                } else if pat.n >= MIN_SAMPLES && pat.solve(capped).is_some() {
+                    (pat.solve(capped), 1)
+                } else if all.n >= MIN_SAMPLES && all.solve(capped).is_some() {
+                    (all.solve(capped), 2)
                 } else {
                     // Nearest SPR bucket of the same group with data.
                     let near = (0..4).filter(|&s| s != spr).filter_map(|s| {
                         let o = pooled(group * 100 + s * 25, group * 100 + s * 25 + 25);
-                        (o.n >= MIN_SAMPLES).then(|| ((s as i32 - spr as i32).abs(), o.ratio()))
+                        (o.n >= MIN_SAMPLES).then(|| ((s as i32 - spr as i32).abs(), o.solve(capped)))
                     });
                     match near.min_by_key(|(d, _)| *d) {
                         Some((_, v)) => (v, 3),
@@ -321,25 +398,37 @@ fn fit(acc: &[Acc]) -> (Vec<f64>, f64, [usize; 5]) {
                     }
                 };
                 levels[lvl] += 1;
-                r[base + class] = v.unwrap_or(1.0).clamp(0.2, 3.0);
-                if a.n > 0.0 {
-                    se += a.mse(r[base + class]) * a.w;
-                    sw += a.w;
-                }
+                r[base + class] = v.unwrap_or(1.0).clamp(0.2, MAX_R);
             }
         }
     }
-    (r, (se / sw.max(1e-12)).sqrt(), levels)
+    (r, levels)
 }
 
-fn json(r: &[f64], world: &World, seed: u64, samples: f64, units: usize, rmse: f64, levels: [usize; 5], note: &str) -> String {
+/// Held-out error: R fitted on the even flops; in every cell, the odd flops' mean of min(1, R x
+/// equity) against their mean realised share (capped at 1 when `capped`). Pot shares, RMS weighted
+/// by the odd flops' weight.
+fn holdout_error(acc: &[Acc], odd: &[Acc], capped: bool) -> f64 {
+    let even: Vec<Acc> = acc.iter().zip(odd).map(|(a, o)| a.minus(o)).collect();
+    let (r, _) = fit(&even, capped);
+    let (mut se, mut sw) = (0.0, 0.0);
+    for (c, o) in odd.iter().enumerate().filter(|(c, o)| o.n >= 500.0 && even[*c].n >= MIN_SAMPLES) {
+        let (pred, target) = if capped { o.capped_means(r[c]) } else { (r[c] * o.sx / o.w, o.sy / o.w) };
+        se += (pred - target).powi(2) * o.w;
+        sw += o.w;
+    }
+    (se / sw.max(1e-12)).sqrt()
+}
+
+fn json(r: &[f64], world: &World, seed: u64, samples: f64, units: usize, rmse: f64, capped: bool, levels: [usize; 5], note: &str) -> String {
     let commit = std::process::Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
     let date = std::process::Command::new("git").args(["log", "-1", "--format=%cs"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
     // Nesting: [leaf][archetype][seat][spr][class].
     let mut s = String::new();
     s.push_str(&format!(
-        "{{\"version\":1,\"provenance\":{{\"seed\":{seed},\"samples\":{},\"units\":{units},\"fit_error\":{rmse:.5},\"fit_levels\":[{}],\"git_commit\":\"{}\",\"date\":\"{}\",\"note\":\"{note}\"}},",
+        "{{\"version\":1,\"provenance\":{{\"seed\":{seed},\"samples\":{},\"units\":{units},\"fit_error\":{rmse:.5},\"fit\":\"{}\",\"fit_levels\":[{}],\"git_commit\":\"{}\",\"date\":\"{}\",\"note\":\"{note}\"}},",
         samples as u64,
+        if capped { "min(1, R eq) matched to min(1, share)" } else { "ratio of share to eq" },
         levels.map(|l| l.to_string()).join(","),
         commit.trim(),
         date.trim()
@@ -349,7 +438,7 @@ fn json(r: &[f64], world: &World, seed: u64, samples: f64, units: usize, rmse: f
         world.edges.map(|e| format!("{e:.5}")).join(",")
     ));
     let mut it = r.iter();
-    let mut level = |dims: &[usize], it: &mut std::slice::Iter<f64>| -> String {
+    let level = |dims: &[usize], it: &mut std::slice::Iter<f64>| -> String {
         fn rec(dims: &[usize], it: &mut std::slice::Iter<f64>) -> String {
             if dims.is_empty() {
                 return format!("{:.4}", it.next().expect("value"));
@@ -367,11 +456,11 @@ fn arg<T: std::str::FromStr>(args: &[String], flag: &str, default: T) -> T {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// Preflop decisions with `new` against R = 1: share of hands whose pure choice changes, and the
-/// aggressive share of hero's range at its first node.
+/// Preflop decisions with the file against R = 1 at hero's first decision (SB: the root; BB: facing
+/// the open): fold and raise shares of its range and the share of hands whose pure choice changes.
 fn report(world: &World, new_json: &str, threads: usize) {
     println!("preflop decisions with the file against R = 1 (hero's first decision node, all hands weighted by reach)");
-    println!("{:8} {:4} {:>10} {:>10} {:>10} {:>10}", "opp", "seat", "fold% R=1", "fold% new", "changed%", "dEV bb");
+    println!("{:8} {:4} {:>9} {:>9} {:>9} {:>9} {:>9}", "opp", "seat", "fold% 1", "fold% new", "raise% 1", "raise% new", "changed%");
     for (name, a) in ARCHETYPES {
         for hero in [Seat::Sb, Seat::Bb] {
             let path: Vec<String> = if hero == Seat::Sb { vec![] } else { vec!["r100".into()] };
@@ -385,19 +474,21 @@ fn report(world: &World, new_json: &str, threads: usize) {
             nr.set_hand_equities(&world.eq_by_class, &world.classes);
             let cur = run(nr);
             let n = base.actions.len();
+            let aggr: Vec<bool> = base.actions.iter().map(|id| !matches!(id.as_str(), "f" | "c" | "x")).collect();
             let argmax = |r: &plo4_engine::decide::br::NodeResult, j: usize| (0..n).max_by(|&x, &y| r.freqs[j * n + x].total_cmp(&r.freqs[j * n + y])).unwrap_or(0);
-            let (mut w, mut fold0, mut fold1, mut changed, mut dev) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut w, mut f0, mut f1, mut a0, mut a1, mut changed) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
             for (j, &h) in base.hands.iter().enumerate() {
                 let Ok(k) = cur.hands.binary_search(&h) else { continue };
                 let r = f64::from(base.reach[j]);
                 w += r;
-                fold0 += r * f64::from(base.freqs[j * n]);
-                fold1 += r * f64::from(cur.freqs[k * n]);
+                f0 += r * f64::from(base.freqs[j * n]);
+                f1 += r * f64::from(cur.freqs[k * n]);
+                a0 += r * (0..n).filter(|&i| aggr[i]).map(|i| f64::from(base.freqs[j * n + i])).sum::<f64>();
+                a1 += r * (0..n).filter(|&i| aggr[i]).map(|i| f64::from(cur.freqs[k * n + i])).sum::<f64>();
                 changed += r * f64::from(u8::from(argmax(&base, j) != argmax(&cur, k)));
-                dev += r * (cur.evs[k * n..(k + 1) * n].iter().zip(&cur.freqs[k * n..]).map(|(e, f)| f64::from(e * f)).sum::<f64>()
-                    - base.evs[j * n..(j + 1) * n].iter().zip(&base.freqs[j * n..]).map(|(e, f)| f64::from(e * f)).sum::<f64>());
             }
-            println!("{name:8} {:4} {:10.1} {:10.1} {:10.1} {:10.3}", if hero == Seat::Sb { "SB" } else { "BB" }, 100.0 * fold0 / w, 100.0 * fold1 / w, 100.0 * changed / w, dev / w);
+            let pc = |x: f64| 100.0 * x / w;
+            println!("{name:8} {:4} {:9.1} {:9.1} {:9.1} {:9.1} {:9.1}", if hero == Seat::Sb { "SB" } else { "BB" }, pc(f0), pc(f1), pc(a0), pc(a1), pc(changed));
         }
     }
 }
@@ -416,22 +507,24 @@ fn main() {
     let rivers: usize = arg(&args, "--rivers", 8);
     let seed: u64 = arg(&args, "--seed", 1);
     let out: String = arg(&args, "--out", "out/realization.json".to_string());
+    let capped = !args.iter().any(|a| a == "--uncapped");
     let want: Vec<String> = arg(&args, "--archetypes", "nit,tag,lag,station,maniac".to_string()).split(',').map(String::from).collect();
     let want_sc: Vec<String> = arg(&args, "--scenarios", "srp100,srp60,3bp100,4bp100".to_string()).split(',').map(String::from).collect();
     let t0 = std::time::Instant::now();
     let sampling = Sampling { rivers, leaf_rivers_per_turn: 2, reduced_lookahead: true, prune_mass: 0.0, seed };
     let archs: Vec<(usize, Archetype, &str)> = ARCHETYPES.iter().enumerate().filter(|(_, (n, _))| want.iter().any(|w| w == n)).map(|(i, (n, a))| (i, *a, *n)).collect();
     let scenarios: Vec<_> = SCENARIOS.iter().filter(|s| want_sc.iter().any(|w| w == s.0)).collect();
-    let mut run = Run { world: &world, ev: Evaluator::new(), acc: vec![Acc::default(); CELLS], units: 0 };
+    let mut run = Run { world: &world, ev: Evaluator::new(), acc: vec![Acc::default(); CELLS], odd: vec![Acc::default(); CELLS], parity: 0, units: 0 };
     std::fs::create_dir_all(std::path::Path::new(&out).parent().unwrap_or(std::path::Path::new("."))).ok();
     let total = archs.len() * 2 * scenarios.len() * flops * 2;
     let mut done = 0usize;
     let mut phase_a = String::new();
     let write = |run: &Run, note: &str| {
-        let (r, rmse, levels) = fit(&run.acc);
+        let (r, levels) = fit(&run.acc, capped);
+        let rmse = holdout_error(&run.acc, &run.odd, capped);
         let samples: f64 = run.acc.iter().map(|a| a.n).sum();
-        std::fs::write(&out, json(&r, &world, seed, samples, run.units, rmse, levels, note)).expect("write output");
-        println!("[{:.0} s] wrote {out}: {} samples, {} units, fit rmse {rmse:.4} (share of pot), levels {levels:?}", t0.elapsed().as_secs_f64(), samples, run.units);
+        std::fs::write(&out, json(&r, &world, seed, samples, run.units, rmse, capped, levels, note)).expect("write output");
+        println!("[{:.0} s] wrote {out}: {} samples, {} units, held-out cell error {rmse:.4} (pot shares), levels {levels:?}", t0.elapsed().as_secs_f64(), samples, run.units);
     };
     for phase in 0..2 {
         for &(ai, a, name) in &archs {
@@ -450,14 +543,13 @@ fn main() {
                     let mut rng = Rng(seed * 7919 + (ai * 100 + hero.index() * 10) as u64 + sname.len() as u64);
                     for f in 0..flops {
                         done += 1;
+                        run.parity = f % 2;
                         let board = board_for(f, &mut rng);
                         let mut flop: Vec<String> = line.iter().map(|s| s.to_string()).collect();
                         flop.push(tree::board_step(&board));
                         let unit = (|| -> Result<(), String> {
                             sim.cache.retain(|p, _| p.iter().all(|s| !tree::is_board_step(s)));
-                            let entry = sim.node(&flop)?;
-                            // Skip pot types the preflop best response never reaches.
-                            if entry.hands.is_empty() || entry.other_hands.is_empty() {
+                            if !seed_full(&mut sim, &flop)? {
                                 return Ok(());
                             }
                             if phase == 1 {
@@ -474,8 +566,7 @@ fn main() {
                                         let t = free[rng.below(free.len())];
                                         let mut p = path.clone();
                                         p.push(tree::board_step(&[t]));
-                                        // Reaches of the line must be non-empty on both sides.
-                                        if sim.node(&p).map(|r| r.hands.is_empty() || r.other_hands.is_empty()).unwrap_or(true) {
+                                        if !seed_full(&mut sim, &p)? {
                                             continue;
                                         }
                                         run.collect(&mut sim, &p, 1, ai)?;
