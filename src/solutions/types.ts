@@ -66,6 +66,12 @@ export interface NodeStrategy {
   node: NodeState;
   hands: readonly HandStrategy[];      // only hands with weight > 0
   summary: StrategySummary;
+  /** Engine providers only: 0 exact, 1 sampled lookahead, 2 depth-limited. Absent means exact (mock). */
+  quality?: 0 | 1 | 2;
+  /** Engine providers only: standard error of the root EV in bb (0 when exact). */
+  seRoot?: number;
+  /** Engine providers only: false while the opponent's per-hand EVs are still being computed. */
+  evsReady?: boolean;
 }
 
 export interface StrategyQuery {

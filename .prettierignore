@@ -5,3 +5,5 @@ package-lock.json
 # Kept exactly as written.
 src/core/types.ts
 src/solutions/types.ts
+src-tauri/target
+engine/target

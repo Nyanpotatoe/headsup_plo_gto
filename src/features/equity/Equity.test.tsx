@@ -48,6 +48,7 @@ function fakeClient(analyze: EngineClient['analyze']): EngineClient {
     }),
     analyze,
     topRange: vi.fn().mockResolvedValue(new Float32Array(COMBO_COUNT).fill(0.5)),
+    decide: vi.fn(),
   };
 }
 
