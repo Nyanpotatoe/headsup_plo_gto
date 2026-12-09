@@ -15,6 +15,7 @@ export function fmtPct(freq: number): string {
 
 /** EV or chip amount in big blinds, without the unit. */
 export function fmtBb(bb: number): string {
+  if (!Number.isFinite(bb)) return '–'; // an EV the engine has not computed yet
   const text = twoDecimals.format(bb);
   return text === '-0.00' ? '0.00' : text;
 }

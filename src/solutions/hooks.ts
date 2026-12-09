@@ -33,6 +33,9 @@ function useQuery<A, T>(args: A | null, run: Run<A, T>): QueryState<T> {
   const channel = useId();
   const key = args === null ? null : JSON.stringify(args);
   const [settled, setSettled] = useState<Settled<T> | null>(null);
+  // Bumped when the provider's answers change; the old data stays up while the new arrives.
+  const [revision, setRevision] = useState(0);
+  useEffect(() => provider.subscribe?.(() => setRevision((r) => r + 1)), [provider]);
 
   useEffect(() => {
     if (key === null) return;
@@ -50,7 +53,7 @@ function useQuery<A, T>(args: A | null, run: Run<A, T>): QueryState<T> {
     return () => {
       live = false;
     };
-  }, [key, provider, channel, run]);
+  }, [key, provider, channel, run, revision]);
 
   const current = settled !== null && settled.key === key && settled.provider === provider;
   return {

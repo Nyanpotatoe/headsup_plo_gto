@@ -33,6 +33,11 @@ export class Lru<V> {
     }
   }
 
+  clear(): void {
+    this.entries.clear();
+    this.total = 0;
+  }
+
   private remove(key: string): void {
     this.total -= this.entries.get(key)?.cost ?? 0;
     this.entries.delete(key);

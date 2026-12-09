@@ -22,7 +22,7 @@
 import { create } from 'zustand';
 import { useOpponentStore } from '@/engine/profileStore';
 import { assert, createRng } from '@/lib';
-import type { HandStrategy, SolutionProvider, SpotConfig } from '@/solutions';
+import type { HandStrategy, RequestAwareProvider, SolutionProvider, SpotConfig } from '@/solutions';
 import type { DrillConfig } from './drills';
 import { gradeDecision } from './grading';
 import { applyAction, dealHand, isHandOver, runBoards } from './hand';
@@ -159,7 +159,20 @@ export const usePracticeStore = create<PracticeState>()((set, get) => {
         assert(strategy, 'the solution has no strategy for this hand');
         const { freqs, evs } = strategy;
         const score = gradeDecision(evs, chosen, hand.node.pot);
-        const decision: Decision = { ...score, node: hand.node, chosenId: actionId, freqs, evs };
+        // Engine answers say how exact they are; the mock has no note.
+        const note = (provider as RequestAwareProvider).noteFor?.(
+          hand.node.spotId,
+          hand.node.path,
+          hand.hero,
+        );
+        const decision: Decision = {
+          ...score,
+          node: hand.node,
+          chosenId: actionId,
+          freqs,
+          evs,
+          ...note,
+        };
         const next = await applyAction(ctx, hand, actionId);
         if (!alive()) return;
         const played = { ...next, decisions: [...next.decisions, decision] };

@@ -33,6 +33,8 @@ pub struct Engine {
     eq_random: Vec<f64>,
     realization: Realization,
     cache: Mutex<Cache>,
+    /// One lock per street being solved, so a second request for it waits for the first one's result.
+    solving: Mutex<HashMap<StreetKey, Arc<Mutex<()>>>>,
 }
 
 /// Seed of every sampled pass (SPEC_D 5.2).
@@ -54,6 +56,9 @@ pub struct DecideRequest {
     pub want_equity: bool,
     /// Opponent-node EVs (pass 2, SPEC_D 3.5): false answers frequencies first with NaN EVs.
     pub want_opponent_evs: bool,
+    /// Run the street's best-response pass even at an opponent node, so a later request for a hero node
+    /// of the street finds it cached (the client starts it when the street is dealt).
+    pub solve_street: bool,
 }
 
 /// `(profile hash, archetype, seat, spot, street entry path)`: one entry holds every node of a street.
@@ -102,6 +107,10 @@ impl Cache {
             self.bytes -= self.map.remove(&k).map_or(0, |e| e.bytes);
         }
     }
+}
+
+fn lock_gate(map: &Mutex<HashMap<StreetKey, Arc<Mutex<()>>>>, key: StreetKey) -> Arc<Mutex<()>> {
+    map.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone()
 }
 
 /// The street a decision path belongs to: everything up to its last board step.
@@ -176,7 +185,7 @@ impl Engine {
         br::install_preflop(PreflopData::new(preflop_ranking(&eq_random, &classes), &eq_random, &tiers, &classes));
         let mut realization = Realization::load(include_str!("../data/realization.json"))?;
         realization.set_hand_equities(&eq_random, &classes);
-        Ok(Engine { eval: Evaluator::new(), classes, rows, eq_random, realization, cache: Mutex::new(Cache::new(CACHE_BYTES)) })
+        Ok(Engine { eval: Evaluator::new(), classes, rows, eq_random, realization, cache: Mutex::new(Cache::new(CACHE_BYTES)), solving: Mutex::new(HashMap::new()) })
     }
 
     /// Best response at a node (SPEC_D 5) in the wire format of SPEC_D 5.3. One pass fills the cache for
@@ -213,12 +222,18 @@ impl Engine {
         let staged = |stage: usize| move |p: f32| progress((stage as f32 + p) / stages as f32);
         // Frequencies at an opponent node do not need the best response: answer them at once; the
         // street's pass (and with it pass 2) runs when the client asks for the EVs.
-        if !request.want_opponent_evs && node.to_act == Some(request.exploiting.other()) && lock().get(&key(&request.path)).is_none() {
+        if !request.want_opponent_evs && !request.solve_street && node.to_act == Some(request.exploiting.other()) && lock().get(&key(&request.path)).is_none() {
             return Ok(encode(&br::opponent_node(&spot, &request.path, &model, &config)?));
         }
         let mut street = None;
         for (stage, end) in boards.iter().map(|&i| i.saturating_sub(1)).chain([request.path.len()]).enumerate() {
             let path = &request.path[..end];
+            street = lock().get(&key(path));
+            if street.is_some() {
+                continue;
+            }
+            let gate = lock_gate(&self.solving, key(path));
+            let _turn = gate.lock().unwrap_or_else(|e| e.into_inner());
             street = lock().get(&key(path));
             if street.is_some() {
                 continue;
@@ -463,6 +478,7 @@ mod tests {
             archetype: Archetype::Tag,
             want_equity: false,
             want_opponent_evs: false,
+            solve_street: false,
         }
     }
 
@@ -575,5 +591,26 @@ mod tests {
         let reach = 48 + 4 * 211_876;
         assert!((0..211_876).all(|i| f32::from_le_bytes(bytes[reach + 4 * i..reach + 4 * i + 4].try_into().unwrap()) == 1.0));
         assert!(e.cache.lock().unwrap().map.keys().any(|k| k.3 == "hu-100|"), "the preflop street is cached");
+    }
+
+    /// Timings of a hero node on each street through `decide`, ancestors included:
+    /// `cargo test --release decide_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn decide_timings() {
+        let e = engine();
+        let (never, quiet) = (AtomicBool::new(false), |_: f32| {});
+        let line = ["r100", "c", "board:Jh7h4d", "x", "x", "board:As", "x", "x", "board:2c", "x"];
+        for (name, len) in [("preflop", 0), ("flop", 4), ("turn", 7), ("river", 10)] {
+            let started = std::time::Instant::now();
+            let bytes = e.decide(&request(Seat::Sb, &line[..len]), &never, &quiet).unwrap();
+            eprintln!("{name}: {:?} ({} bytes, quality {})", started.elapsed(), bytes.len(), u32_at(&bytes, 20));
+        }
+        let mut r = request(Seat::Sb, &line[..7]);
+        r.path.pop();
+        r.want_opponent_evs = true;
+        let started = std::time::Instant::now();
+        e.decide(&r, &never, &quiet).unwrap();
+        eprintln!("turn entry node (opponent's) with pass 2, street already solved: {:?}", started.elapsed());
     }
 }

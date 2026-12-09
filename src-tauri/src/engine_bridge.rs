@@ -213,7 +213,7 @@ fn archetype(name: &str) -> Result<Archetype, String> {
 }
 
 /// Layer D best response (SPEC_D 5): raw response in the wire format of SPEC_D 5.3. `params` holds the
-/// 32 profile values; `want_opponent_evs` asks for pass 2 at opponent nodes. The work runs on a
+/// 32 profile values; `want_opponent_evs` asks for pass 2 at opponent nodes, `solve_street` for the street's pass at one. The work runs on a
 /// blocking thread; `engine_decide_cancel` and `engine_decide_progress` take the same `request_id`.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -226,6 +226,7 @@ pub async fn engine_decide(
     params: Vec<f32>,
     want_equity: bool,
     want_opponent_evs: bool,
+    solve_street: bool,
     request_id: u64,
 ) -> Result<Response, String> {
     let engine = loaded(&state)?.engine.clone();
@@ -237,6 +238,7 @@ pub async fn engine_decide(
         archetype: archetype(&archetype_name)?,
         want_equity,
         want_opponent_evs,
+        solve_street,
     };
     let job = Arc::new(Job::default());
     state.1 .0.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id, job.clone());

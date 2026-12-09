@@ -538,6 +538,12 @@ export interface DecideRequest {
   exploitingSeat: Seat;
   profile: OpponentProfile;
   wantEquity?: boolean;
+  /** Pass 2 at opponent nodes (SPEC_D 3.5): without it their `evs` are NaN, and they answer at once. */
+  wantOpponentEvs?: boolean;
+  /** Run the street's best-response pass even at an opponent node (prefetch for the hero nodes after it). */
+  solveStreet?: boolean;
+  /** Share of the job done, 0..1, polled while it runs. */
+  onProgress?: (progress: number) => void;
 }
 
 /** 0 exact, 1 sampled lookahead, 2 depth-limited (equity leaves scaled by realisation factors). */

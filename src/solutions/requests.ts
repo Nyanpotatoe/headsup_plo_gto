@@ -20,6 +20,14 @@ export interface FilteredStrategyQuery extends StrategyQuery, RequestOptions {
   filterSpec?: HandFilterSpec;
 }
 
+/** What an engine answer says about how far its numbers can be trusted (see `NodeStrategy`). */
+export interface AnswerNote {
+  quality: 0 | 1 | 2;
+  seRoot: number;
+  /** EV of the hand's suit-equivalent class per action; steadier than the hand's own when approximate. */
+  groupEvs: readonly number[];
+}
+
 /** Any `SolutionProvider` is assignable to this, so callers can always pass the extras. */
 export interface RequestAwareProvider extends SolutionProvider {
   /** Without this the caller has to apply `filterSpec` itself. */
@@ -49,4 +57,8 @@ export interface RequestAwareProvider extends SolutionProvider {
   ): Promise<readonly { hand: Hand; weight: number }[]>;
   /** Supersedes whatever is outstanding on `channel`. */
   cancel?(channel: string): void;
+  /** The note on an answer already fetched with `getHandStrategy`; undefined if there is none. */
+  noteFor?(spotId: string, path: ActionPath, hand: Hand): AnswerNote | undefined;
+  /** Calls `listener` when answers already given may have changed (new opponent, EVs arrived). */
+  subscribe?(listener: () => void): () => void;
 }

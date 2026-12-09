@@ -1,3 +1,4 @@
+import { useSolveProgress } from '@/engine';
 import { useSolutionProvider } from '@/solutions';
 import { ActionLog } from './ActionLog';
 import { FeedbackPanel } from './FeedbackPanel';
@@ -11,6 +12,9 @@ import { usePracticeStore } from './usePracticeStore';
 export function PracticePage() {
   const provider = useSolutionProvider();
   const inSetup = usePracticeStore((s) => s.phase === 'setup');
+  const node = usePracticeStore((s) => s.hand?.node);
+  // The hero's node being graded, when the engine is still solving it.
+  const progress = useSolveProgress(node?.spotId ?? '', node?.path ?? []);
   useHotkeys(provider);
   useAutoAdvance(provider);
 
@@ -24,7 +28,7 @@ export function PracticePage() {
             <GradingGuide />
           ) : (
             <>
-              <FeedbackPanel />
+              <FeedbackPanel progress={progress} />
               <ActionLog />
             </>
           )}

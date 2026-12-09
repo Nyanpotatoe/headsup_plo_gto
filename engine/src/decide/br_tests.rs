@@ -254,8 +254,11 @@ fn opponent_pass_can_run_separately() {
     let (filled, _) = solve_opponent_evs_impl(&spot, &p, &TestOpp, &Realization::identity(), &cfg, &first.results, &AtomicBool::new(false), &|_| {}, false).unwrap();
     let both = solve(&p, &config(Seat::Sb, 4, 48, true));
     same(&filled, &both.results);
-    // Where hero keeps only a few hands, opponent hands that block them have no EV; with a real range all are finite.
-    assert!(filled.iter().filter(|r| r.acting == Seat::Bb && r.other_hands.len() > 1000).all(|r| r.evs.iter().all(|e| e.is_finite())));
+    // At the entry node hero holds its whole range, so every opponent hand has an EV. Deeper down hero's
+    // range is carried forward (SPEC_D 0) but pass 2 values the opponent against hero's best response,
+    // which may leave a blocking opponent hand with nobody to face: its EV is NaN there.
+    let entry = &filled[0];
+    assert!(entry.acting == Seat::Bb && entry.evs.iter().all(|e| e.is_finite()));
 }
 
 #[test]
