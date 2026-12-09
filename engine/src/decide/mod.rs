@@ -142,11 +142,11 @@ pub struct SpotConfig { pub id: String, pub stack_bb: f64, pub sb: f64, pub bb: 
 pub struct Profile { pub params: [f32; NUM_PARAMS] }
 impl Profile {
     /// Exactly `NUM_PARAMS` finite values inside the ranges of SPEC_D 2.2.
-    pub fn from_slice(values: &[f32]) -> Result<Profile, String> { todo!() }   // stub
+    pub fn from_slice(values: &[f32]) -> Result<Profile, String> { opponent::profile_from_slice(values) }
     /// The five presets of engine/data/profiles.json.
-    pub fn preset(a: Archetype) -> Profile { todo!() }                          // stub
+    pub fn preset(a: Archetype) -> Profile { opponent::profile_preset(a) }
     /// FNV-1a 64 of b"hupl-profile-v1" then each param's f32 bits, little-endian, -0.0 as 0.0.
-    pub fn hash(&self) -> u64 { todo!() }                                       // stub
+    pub fn hash(&self) -> u64 { opponent::profile_hash(self) }
 }
 
 /// What the policy may read about a node.
