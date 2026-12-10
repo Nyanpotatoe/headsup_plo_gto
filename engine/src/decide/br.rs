@@ -604,7 +604,8 @@ impl<'a> Cx<'a> {
         let live = live_weights(other, &node.board);
         let value = |h: usize, eq: f64| {
             let r = if all_in { 1.0 } else { f64::from(self.real.factor(leaf_street, h, q, spr, self.cfg.archetype)) };
-            live[h] * (pot * (r * eq).min(1.0) - inv)
+            // Uncapped (decided with the user): against an exploitable opponent a hand can win more than the pot.
+            live[h] * (pot * r * eq - inv)
         };
         if node.board.is_empty() {
             let pre = self.pre.ok_or("preflop data is not installed (br::install_preflop)")?;

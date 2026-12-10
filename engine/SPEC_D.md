@@ -17,6 +17,7 @@ Decided with the user after the pilot (2026-12-09):
 - **Opponent-node EVs are lazy.** The opponent's frequencies are returned first; pass 2 (section 3.5) runs afterwards and its EVs fill in when done.
 - **Approximate results are marked.** Nodes with `quality` other than exact show an "approximate" label with `se_root`; at nodes with sampled or depth-limited values the UI shows EVs for groups (matrix cells, categories, table groups) and hides single-hand EVs.
 - **Hero's reach along a path.** At a hero action on the path, hero's reach after it is narrowed to the hands whose best response takes the action (`reach' = reach * [BR choice of h == action]`, ties split as the best response splits them). Only if that leaves zero total reach (no hand of hero's range takes the action under best response: a true deviation) the range carries forward instead: `reach' = reach before the action`, for every hand. Practice may pin one hand (`pin_hand`): at every hero action on the path the pinned hand keeps its pre-action reach even if best response would drop it, so the hero's real hand can still be graded after a mistake; Study never pins. A pin changes only the reach columns of the queried street, not any value, so it is part of that street's cache key and the earlier streets stay shared. The opponent's reach is unaffected. `evaluate_fixed` is unchanged.
+- **Depth-limited leaves are uncapped** (2026-12-10): leaf value `pot * R * eq - invested`, so `R` above 1 can credit a hand with winning more than the pot against an exploitable opponent. The extra value comes from the opponent model, not data.
 - **Preset defaults are frozen** as in section 2.2 (labeled assumptions) and `R` is calibrated once against them. Changing a default means re-running the calibration.
 
 Words and conventions used throughout:
@@ -193,7 +194,7 @@ The recursion needs only `cfv`; `live` is computed once at the root of the pass 
 | Showdown leaf (river) | `Sweeper::river(board, hero_weights, opp_reach)` returns for every hero hand the opponent weight `below`, `tied` and `total`: `cfv(h) = pot * (below + 0.5 * tied) - invested_hero * total`. |
 | Chance (next card) | for each dealt card `c`: opponent reach `r(o) * [c not in o]`, hero hands holding `c` get nothing; `cfv_N(h) = (1/m) * sum over c of cfv_{N.c}(h)` with `m = 52 - |B| - 8`, the number of cards unseen by a compatible pair `(h, o)`. This is exact: for a fixed `(h, o)` every compatible card has probability `1/m`. |
 | All-in run-out | street closed with a player all-in and cards to come: no betting; `cfv(h)` is the showdown value averaged over the remaining cards, computed with `sweep::sweep_runouts` (`won` and `W` per hero hand): `cfv(h) = (pot * won - invested_hero * W) / m2`, `m2` = number of compatible card sets. |
-| Depth-limited leaf (section 4 and 3.6) | `cfv(h) = live(h) * (pot * min(1, R * eq(h)) - invested_hero)`, `eq` the hero equity against `r` over the remaining cards, `R` the realisation factor of `engine/data/realization.json`. Used only where section 3.6 says so. |
+| Depth-limited leaf (section 4 and 3.6) | `cfv(h) = live(h) * (pot * R * eq(h) - invested_hero)`, `eq` the hero equity against `r` over the remaining cards, `R` the realisation factor of `engine/data/realization.json`. Used only where section 3.6 says so. |
 
 **Fold-leaf live weight.** `live(h)` for all hands at once by inclusion-exclusion, the same identity as the sweep: with per-card, per-pair, per-triple and total accumulators of the opponent reach, `live(h) = total - sum cards + sum pairs - sum triples + r(h)`, zero for hero hands that touch the board. One pass over the live opponent hands, then one over the hero hands.
 
@@ -296,7 +297,7 @@ A full walk from preflop to the river is not feasible live (3.6). The preflop pa
 
 - **Fold leaves**: exact, as in 3.2.
 - **All-in leaves** (a 5-bet called): hero equity against the opponent's reach times the pot, `R = 1` (nothing to realise).
-- **Reaches-the-flop leaves** (limp and check; any call that does not put a player all-in): `cfv(h) = live(h) * (pot * min(1, R * eq(h)) - invested_hero)`. `eq(h)` is hero's all-in equity against the opponent's leaf range over a random flop, turn and river. `R = R(leaf street = flop, hand class, seat, SPR, archetype)` is read from `engine/data/realization.json` (4.2). The flop-end leaves of the flop pass (3.6) use the same function with `leaf street = turn`.
+- **Reaches-the-flop leaves** (limp and check; any call that does not put a player all-in): `cfv(h) = live(h) * (pot * R * eq(h) - invested_hero)`. `eq(h)` is hero's all-in equity against the opponent's leaf range over a random flop, turn and river. `R = R(leaf street = flop, hand class, seat, SPR, archetype)` is read from `engine/data/realization.json` (4.2). The flop-end leaves of the flop pass (3.6) use the same function with `leaf street = turn`.
 
 ### 4.1 Equity from the layer A table, not from sampling
 
@@ -312,7 +313,7 @@ Per-hand equity from sampled boards is too noisy for preflop decisions (a 2,000-
 `R` turns equity into realised equity. It is the only place layer D needs data about how hands play after the flop, and it is calibrated by simulation (SPEC 8), not assumed:
 
 - Key: leaf street (2: leaf into the flop, leaf into the turn), hand class (25: suit pattern, 5 values - rainbow, single-suited, double-suited, three-suited, monotone - times the quintile of `eq_random_hu` among all hands), seat of the hand's owner (2), SPR at the leaf, `stack behind / pot`, in 4 buckets with edges `[3, 6, 12]` (so under 3, 3-6, 6-12, 12+), archetype (5). 2,000 numbers.
-- Application: `realised share = min(1, R * eq)`. `R = 1` is the identity.
+- Application: `realised share = R * eq`, not capped at 1 (decided with the user 2026-12-10: against an exploitable opponent a hand's realised share can exceed the pot). `R = 1` is the identity.
 - File `engine/data/realization.json`: `{ "version": 1, "provenance": { "seed", "samples", "fit_error", "git_commit", "date" }, "spr_edges": [3, 6, 12], "classes": { "suit_patterns": [...], "eq_quintile_edges": [...] }, "r": [leaf][archetype][seat][spr][class] }` with arrays nested in that order, archetype order nit, tag, lag, station, maniac and seat order SB, BB. A placeholder with every entry 1 is committed first; the calibration run overwrites it.
 - Until it is calibrated, `R = 1` everywhere, marked in code with `// shortcut: R = 1 until the calibration run replaces realization.json`.
 - **Known risk.** With `R = 1` the preflop pass values a hand as if it checked down to showdown. Hands that realise more equity than they have (suited nut-flush hands, hands that play well in position) are undervalued, hands that realise less (offsuit rags, out of position) are overvalued, so preflop BR ranges are too wide for the latter and too tight for the former. The size of the error is unknown until the calibration run; a second effect that `R` cannot capture at all is the value of exploiting the opponent after the flop (3.6 shows how large that is against a very exploitable opponent: leaf equity value 2.7 bb vs 7.2 bb for the full lookahead on the pilot turn spot). Section 9 lists both as risks the user should weigh.
@@ -934,7 +935,7 @@ Presets in TS are a copy of `engine/data/profiles.json`; a Vitest test reads tha
 
 ## 8. Known risks and what is an assumption
 
-Assumptions (labeled again so none hides): every opponent parameter default (2.2); the bucket definitions and the `0.6 d + 0.4 (1 - s)`, `s + 0.5 d` scores (2.3, 2.4); the size-choice rule (2.2.2); the commitment halving (2.4); the draw-out count ignoring nut-ness; the hand-class key and SPR edges of `R` (4.2); the leaf function `min(1, R * eq)`; the lookahead and sampling plan (3.6); the PCHIP interpolation of the layer A tiers (4.1); the acceptance thresholds of section 6.
+Assumptions (labeled again so none hides): every opponent parameter default (2.2); the bucket definitions and the `0.6 d + 0.4 (1 - s)`, `s + 0.5 d` scores (2.3, 2.4); the size-choice rule (2.2.2); the commitment halving (2.4); the draw-out count ignoring nut-ness; the hand-class key and SPR edges of `R` (4.2); the leaf function `R * eq` (uncapped); the lookahead and sampling plan (3.6); the PCHIP interpolation of the layer A tiers (4.1); the acceptance thresholds of section 6.
 
 Risks:
 

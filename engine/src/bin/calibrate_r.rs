@@ -507,7 +507,7 @@ fn main() {
     let rivers: usize = arg(&args, "--rivers", 8);
     let seed: u64 = arg(&args, "--seed", 1);
     let out: String = arg(&args, "--out", "out/realization.json".to_string());
-    let capped = !args.iter().any(|a| a == "--uncapped");
+    let capped = args.iter().any(|a| a == "--capped"); // the leaf formula is uncapped (SPEC_D 4.2)
     let want: Vec<String> = arg(&args, "--archetypes", "nit,tag,lag,station,maniac".to_string()).split(',').map(String::from).collect();
     let want_sc: Vec<String> = arg(&args, "--scenarios", "srp100,srp60,3bp100,4bp100".to_string()).split(',').map(String::from).collect();
     let t0 = std::time::Instant::now();
